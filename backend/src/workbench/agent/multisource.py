@@ -45,7 +45,7 @@ def read_source_set(project, llm, regions, instruction, progress, cancel):
         cancel.check()
         result = llm.complete_json(NOTES_SYSTEM, [{"role": "user", "content": content}], NOTES_SCHEMA,
                                    images=images or None, cancel=cancel,
-                                   max_tokens=min(4096, reply_tokens(context_window(llm)), max(512, budget // 4)))
+                                   max_tokens=reply_tokens(context_window(llm)))
         cancel.check()
         usage.steps += 1
         usage.input_tokens += result.input_tokens

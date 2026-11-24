@@ -5,7 +5,7 @@ import pytest
 from test_agent import ScriptedLLM
 from test_documents import text_pdf
 from workbench.agent.guidance import SkillGuidance
-from workbench.agent.multisource import run_source_build, run_with_evidence
+from workbench.agent.multisource import read_source_set, run_source_build, run_with_evidence
 from workbench.agent.build import run_build
 from workbench.config import AgentConfig, load_settings
 from workbench.documents import MAX_PAGE_TEXT, source_batches, source_context
@@ -21,6 +21,32 @@ def notes(messages):
 
 def guidance():
     return SkillGuidance(load_settings().skill_dir)
+
+
+@pytest.mark.parametrize("window,expected", [(8192, 4096), (131072, 32768)])
+def test_source_reading_uses_the_models_reply_budget(monkeypatch, window, expected):
+    from types import SimpleNamespace
+    from workbench.llm.base import LLMResult
+
+    evidence = SimpleNamespace(ref="obs-source")
+    region = SourceRegion(source_id="src-source")
+    monkeypatch.setattr("workbench.agent.multisource.source_batches", lambda *a, **kw: [[region]])
+    monkeypatch.setattr("workbench.agent.multisource.source_context",
+                        lambda *a, **kw: ("Equipment A1 is a pump.", [], [evidence]))
+    requested = []
+
+    def complete(*args, **kwargs):
+        requested.append(kwargs["max_tokens"])
+        return LLMResult(data={"facts": [{"text": "A1 is a pump.", "evidence": [evidence.ref]}],
+                               "questions": []}, raw_text="", input_tokens=20, output_tokens=10)
+
+    llm = SimpleNamespace(supports_images=False, context_tokens=lambda: window, complete_json=complete)
+    text, refs, questions, usage = read_source_set(None, llm, [region], "Build A1", lambda *_: None,
+                                                 CancelToken())
+    assert requested == [expected]
+    assert text == "obs-source: A1 is a pump."
+    assert refs == [evidence] and not questions
+    assert (usage.input_tokens, usage.output_tokens) == (20, 10)
 
 
 def test_mixed_build_uses_references_and_saves_only_final_proposal(workspace):

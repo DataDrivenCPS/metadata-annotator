@@ -41,7 +41,7 @@ def id_pattern(*kinds: str) -> str:
 
 
 def new_id(kind: str) -> str:
-    return f"{ID_PREFIX[kind]}-{secrets.token_hex(3)}"
+    return f"{ID_PREFIX[kind]}-{secrets.token_hex(8)}"
 
 
 class ProjectGraph:

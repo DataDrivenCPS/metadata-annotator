@@ -360,7 +360,7 @@ class RunManager:
         else:
             def work(llm, rid, progress, token):
                 return run_build(project, llm, self.guidance, base, source_ids, instruction, rid, progress, token,
-                                 record_ids=picked)
+                                 record_ids=picked, agent=self.settings.agent)
         return self._launch(project, cfg, work, supersedes_proposal_id, kind="build", mode="build",
                             input_revision=base, source_ids=source_ids, selection=selection, instruction=instruction)
 

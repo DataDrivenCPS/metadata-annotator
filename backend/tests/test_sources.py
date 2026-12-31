@@ -31,6 +31,20 @@ def test_headers_are_point_names():
     assert "Timestamp" not in names and "Quality" not in names and "LT-101" in names
 
 
+def test_stream_name_is_preferred_over_numeric_export_index():
+    rows, delim = read_grid(b",stream_uri,source_id,stream_name\n213,urn:stream:1,niagara,/AC_AHU03_Temp\n")
+    cfg, _ = suggest_config(rows, delim)
+    assert cfg.name_column == 3 and cfg.metadata_columns == [0, 1, 2]
+    assert extract_records(rows, cfg)[0]['name'] == '/AC_AHU03_Temp'
+
+
+def test_named_column_is_preferred_over_id_but_id_alone_still_works():
+    for header, expected in [('id,stream_name', 1), ('id,description', 0)]:
+        rows, delim = read_grid(f'{header}\n213,A1:Temp\n'.encode())
+        cfg, _ = suggest_config(rows, delim)
+        assert cfg.name_column == expected
+
+
 def test_columns_describe_points():
     rows, delim = grid("points_wide.csv")
     cfg, _ = suggest_config(rows, delim)

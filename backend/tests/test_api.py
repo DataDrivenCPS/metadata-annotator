@@ -95,6 +95,7 @@ def test_source_upload_preview_confirm(client):
 
 def test_pdf_preview_build_and_review_flow(client, monkeypatch):
     from test_agent import ScriptedLLM
+    from test_planning import point_plan
     from test_documents import text_pdf
 
     pid = client.post('/api/projects', json={'name': 'Document model'}).json()['id']
@@ -111,7 +112,7 @@ def test_pdf_preview_build_and_review_flow(client, monkeypatch):
     assert rendered.status_code == 200 and rendered.headers['content-type'] == 'image/png'
     assert client.get(f'/api/projects/{pid}/sources/{sid}/pages/0.png').status_code == 400
     assert client.get(f'/api/projects/{pid}/sources/{sid}/file').headers['content-type'] == 'application/pdf'
-    llm = ScriptedLLM([{'action': 'propose', 'explanation': 'The source identifies TK-2 as a tank.',
+    llm = ScriptedLLM([point_plan, {'action': 'propose', 'explanation': 'The source identifies TK-2 as a tank.',
                         'operations': [{'op': 'create_equipment', 'label': 'DOC-TK-2', 'type': 'watr:Tank'}]}])
     llm.supports_images = True
     llm.health = lambda: {'ok': True}
@@ -135,7 +136,7 @@ def test_pdf_preview_build_and_review_flow(client, monkeypatch):
     proposal = client.get(f'/api/projects/{pid}/proposals/{proposal_id}').json()
     assert proposal['kind'] == 'build'
     assert proposal['selection']['source_regions'][0]['pages'] == [2]
-    assert 'Page two: TK-2' in llm.seen[0][0]['content']
+    assert 'Page two: TK-2' in llm.seen[1][0]['content']
     assert 'Page one: P-1' not in llm.seen[0][0]['content']
     assert client.get(f'/api/projects/{pid}/model').json()['head'] == base
     applied = client.post(f'/api/projects/{pid}/proposals/{proposal_id}/apply')

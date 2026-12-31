@@ -556,6 +556,8 @@ def resolve(pg: ProjectGraph, vocab: Vocabulary, ops: list, first: int = 0) -> R
     minted: dict[str, tuple[str, int]] = {}  # minted id -> (placeholder, operation number in messages)
     readings: list[str] = []  # terms written by name, and what they were read as
     created: dict[str, str] = {}  # id -> kind, for entities created earlier in the list
+    reserved_ids = {op.id for op in ops if op.op.startswith('create_')
+                    and op.id and not op.id.startswith(PLACEHOLDER)}
     created_relationships: set[str] = set()
     deleted: set[str] = set()
     out = []
@@ -781,7 +783,13 @@ def resolve(pg: ProjectGraph, vocab: Vocabulary, ops: list, first: int = 0) -> R
                     continue
                 eid = raw
             else:
-                eid = new_id(kind)
+                for _ in range(100):
+                    eid = new_id(kind)
+                    if eid not in created and eid not in reserved_ids and pg.iri(eid) is None:
+                        break
+                else:
+                    report('could not allocate a unique entity id')
+                    continue
                 if raw:
                     placeholders[raw] = eid
                     minted[eid] = (raw, origin[i] + 1 - first)

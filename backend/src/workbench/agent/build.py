@@ -1,6 +1,10 @@
-"""Build an initial model from confirmed source records.
+"""Plan a bounded draft from evidence, with optional detailed point enrichment.
 
-Follows the BuildingMOTIF skill's point-list workflow (``point_labels.md``,
+The public entry inventories the source, chooses vocabulary-backed assertion scope,
+validates representative extraction rules, and builds the selected entities. The point
+mapper runs only when the plan selects it, under the same build allowance.
+
+The optional point worker follows the BuildingMOTIF point-list workflow (``point_labels.md``,
 ``building_models.md``) instead of asking a model to classify every row:
 
 1. **Source pattern.** The model looks at a sample and says how to read a record: a regular
@@ -23,6 +27,7 @@ The result is one reviewable build proposal whose points cite their source recor
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -36,7 +41,7 @@ from .. import operations as ops_mod
 from ..llm import CancelToken, LLMClient, LLMError, context_window, reply_tokens
 from ..llm.base import REPLY_TOKENS
 from ..project import Project
-from ..schemas import EvidenceRef, Observation, SelectionScope
+from ..schemas import EvidenceRef, Observation, SelectionScope, SourceRegion
 from .correction import TOOL_ACTIONS, _call_tool, _fmt_args, _fmt_result
 from .guidance import SkillGuidance
 from .tools import AgentTools, curie
@@ -47,6 +52,10 @@ SAMPLE_SIZE = 60
 BATCH = 30
 MAX_TOOL_STEPS = 6
 MIN_COVERAGE = 0.9
+
+
+class MappingAnswerError(LLMError):
+    """The tool loop ended without a usable mapping response."""
 
 
 @dataclass
@@ -67,6 +76,7 @@ class TokenGroup:
     units: str | None
     recs: list[Rec] = field(default_factory=list)
     mapping: dict[str, Any] | None = None
+    deferred: bool = False
 
 
 @dataclass
@@ -75,6 +85,7 @@ class EquipGroup:
     equipment: list[str]
     tokens: list[str]  # token-group ids
     mapping: dict[str, Any] | None = None
+    deferred: bool = False
 
 
 @dataclass
@@ -108,6 +119,8 @@ Rules:
   "TK-101"), not a type. Use "none" if the records do not say which equipment a point is on.
 - The token is the part that repeats across equipment and says what kind of point it is
   (e.g. "DMPR COMD", "Zone Air Temp", "Feed pH"). A description column is a good token.
+- Separate building/equipment identifiers from the point token, including repeated prefixes
+  inside a path. Historian export suffixes are not part of the point type.
 - The pattern must match (nearly) every name. Prefer simple patterns.
 """
 
@@ -213,6 +226,20 @@ class Session:
         self.workers = max(1, int(getattr(getattr(llm, "cfg", None), "concurrency", 1)))
         reply = reply_tokens(context_window(llm))
         self.llm_options = {"max_tokens": reply} if reply < REPLY_TOKENS else {}  # else the adapter's default
+        cfg = getattr(llm, "cfg", None)
+        self.cache_identity = {
+            "revision": rid, "vocabulary": self.vocab.cache_key(),
+            "provider": llm.provider, "model": llm.model, "base_url": getattr(cfg, "base_url", None),
+            "settings": cfg.run_settings() if callable(getattr(cfg, "run_settings", None)) else {},
+            "sources": [src.model_dump(mode="json") for src in project.sources()],
+            "evidence_context": evidence_context, "source_evidence": sorted(self.source_evidence),
+        }
+        if getattr(llm, 'plan', None) is not None:
+            self.cache_identity['modeling_scope'] = llm.plan.model_dump()
+
+    def checkpoint_key(self, kind: str, request: Any) -> str:
+        payload = json.dumps([self.cache_identity, request], sort_keys=True)
+        return f"build_{kind}_v1:" + hashlib.sha256(payload.encode()).hexdigest()
 
     def progress(self, stage: str, message: str, data: dict) -> None:
         with self._lock:
@@ -249,12 +276,20 @@ class Session:
                     raise future.exception()  # type: ignore[misc]
 
     def ask_with_tools(self, system: str, messages: list[dict], schema: dict, final: str) -> dict:
-        for step in range(MAX_TOOL_STEPS + 1):
-            if step == MAX_TOOL_STEPS:
-                messages.append({"role": "user", "content": f'You must now answer with action "{final}".'})
-            data = self.ask(system, messages, schema)
+        final_schema = copy.deepcopy(schema)
+        final_schema["properties"]["action"]["enum"] = [final]
+        payload = 'mappings' if final == 'map' else 'plan'
+        final_schema["properties"].pop("args", None)
+        final_schema["required"] = ["action", payload]
+        for step in range(MAX_TOOL_STEPS + 2):
+            finishing = step >= MAX_TOOL_STEPS
+            if finishing:
+                messages.append({"role": "user", "content":
+                                 f'Tool calls are finished. Answer with action "{final}" and the complete {payload}. '
+                                 'Do not call tools. Leave unsupported assertions unresolved.'})
+            data = self.ask(system, messages, final_schema if finishing else schema)
             action = data.get("action")
-            if action == final:
+            if action == final and isinstance(data.get(payload), list if final == 'map' else dict):
                 return data
             if action in TOOL_ACTIONS and step < MAX_TOOL_STEPS:
                 args = data.get("args") or {}
@@ -262,8 +297,11 @@ class Session:
                 self.progress("tool", f"{action}({_fmt_args(args)})", {"result_preview": str(result)[:200]})
                 messages.append({"role": "user", "content": f"Result of {action}:\n{_fmt_result(result)}"})
             else:
-                messages.append({"role": "user", "content": f'Reply with a tool call or action "{final}".'})
-        raise LLMError(f"the model did not produce a {final} answer")
+                messages.append({"role": "user", "content":
+                                 f'Return action "{final}" with {payload}.' if finishing else
+                                 f'Reply with a tool call or action "{final}" with {payload}.'})
+        raise MappingAnswerError(f"the model did not produce a {final} answer after {MAX_TOOL_STEPS} tool steps "
+                                 f"and 2 final-answer attempts (last action: {action!r})")
 
 
 def _source_value(spec: str, rec: Rec, m: re.Match | None) -> str | None:
@@ -324,11 +362,19 @@ def _rec_line(r: Rec) -> str:
 
 
 def _parse_source(s: Session, recs: list[Rec], filename: str, instruction: str):
+    s.cancel.check()
     columns = sorted({k for r in recs for k in r.meta})
     msgs = [{"role": "user", "content":
              f"Source: {filename}\nModel vocabulary: {s.vocab.profile.label}\nMetadata columns: {columns or 'none'}\n"
              f"{len(recs)} records; a sample:\n" + "\n".join(_rec_line(r) for r in _sample(recs, SAMPLE_SIZE))
              + (f"\n\nThe person says: {instruction}" if instruction else "")}]
+    key = s.checkpoint_key("parse", [PARSE_SYSTEM, msgs])
+    saved = s.project.store.get_meta(key)
+    if saved is not None:
+        coverage, failures, error = apply_spec(saved, recs)
+        if error is None:
+            s.progress("pattern", f"Reused saved naming convention for {filename}", {})
+            return saved, coverage, failures
     spec: dict = {}
     coverage, failures = 0.0, []
     for attempt in range(3):
@@ -347,13 +393,19 @@ def _parse_source(s: Session, recs: list[Rec], filename: str, instruction: str):
                             + "\n".join(failures[:25]))
         elif len(recs) > 60 and len(tokens) > 0.5 * len(recs):
             problems.append(f"{len(tokens)} distinct tokens for {len(recs)} records: the token should be "
-                            "the part that repeats across equipment, not the whole name")
+                            "the part that repeats across equipment, not the whole name. Parsed examples:\n"
+                            + "\n".join(f"{r.name} -> equipment={r.equip!r}, token={r.token!r}"
+                                        for r in _sample([r for r in recs if r.parsed], 12)))
         if not problems:
             break
         msgs.append({"role": "user", "content": "That does not work yet: " + "; ".join(problems)
                      + "\nRevise the reply."})
     if coverage == 0:
         raise LLMError(f"Could not read records from {filename}; check its CSV structure.")
+    if problems:
+        raise LLMError(f"Could not determine a reusable naming convention for {filename}. "
+                       + "; ".join(problems) + ". Stopped before mapping; provide a more specific naming convention.")
+    s.project.store.set_meta(key, spec)
     return spec, coverage, failures
 
 
@@ -361,8 +413,121 @@ def _parse_source(s: Session, recs: list[Rec], filename: str, instruction: str):
 
 def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: str, source_ids: list[str],
               instruction: str, run_id: str | None, progress: Progress, cancel: CancelToken,
+              evidence_context: str = '', persist: bool = True, source_evidence: list | None = None,
+              record_ids: set[str] | None = None, *, agent=None, modeling_plan=None) -> BuildOutcome:
+    """Inventory -> plan -> grounded draft -> optional, bounded point enrichment."""
+    from ..config import AgentConfig
+    from .planning import (BudgetedClient, BuildBudgetExceeded, extract_entities, make_plan, selected_records)
+
+    limits = agent or AgentConfig()
+    client = llm if isinstance(llm, BudgetedClient) else BudgetedClient(llm, limits)
+    initial_calls, initial_input, initial_output = client.calls, client.input_tokens, client.output_tokens
+    session = Session(project, client, guidance, rid, progress, cancel, evidence_context, source_evidence)
+    observations = project.point_records(source_ids)
+    if record_ids is not None:
+        observations = [o for o in observations if o.id in record_ids]
+    if not observations:
+        raise LLMError('No confirmed records in this selection; confirm the source structure first.')
+    try:
+        plan = modeling_plan or make_plan(session, source_ids, observations, instruction)
+    except BuildBudgetExceeded as exc:
+        session.outcome.questions = [str(exc)]
+        session.outcome.explanation = 'The build budget ended during planning; no model changes were proposed.'
+        return session.outcome
+    client.plan = plan
+    selected = selected_records(plan, observations)
+    point_targets: dict[str, set[str]] = {}
+    prefix, coverage = extract_entities(plan, project, rid, selected, limits.build_max_entities, cancel,
+                                        point_targets=point_targets)
+    progress('preflight', f"Scope covers {len(selected)} records and {coverage['entities']} entities; "
+                         + ('detailed point mapping selected' if plan.map_points else 'point mapping deferred'),
+             {'coverage': coverage, 'budget': client.summary(), 'plan': plan.model_dump()})
+    outcome = None
+    remaining = max(0, limits.build_max_entities - sum(o['op'].startswith('create_') for o in prefix))
+    modeled = project.built_records(rid)
+    unbuilt = [o for o in selected if o.id not in modeled]
+    detail = []
+    if plan.map_points:
+        for obs in unbuilt:
+            if obs.id in point_targets:
+                detail.append(obs)  # refining a planned point needs no additional entity
+            elif remaining:
+                detail.append(obs)
+                remaining -= 1
+    deferred = len(unbuilt) - len(detail)
+    if detail:
+        try:
+            outcome = run_point_build(
+                project, client, guidance, rid, source_ids, instruction, run_id, progress, cancel,
+                evidence_context=evidence_context, persist=False, source_evidence=source_evidence,
+                record_ids={o.id for o in detail}, prefix_operations=prefix, parse_selected_only=True,
+                point_targets=point_targets)
+        except BuildBudgetExceeded as exc:
+            session.outcome.questions.append(str(exc))
+    if outcome is None:
+        outcome = BuildOutcome()
+        if prefix:
+            cancel.check()
+            candidate = project.build_candidate(rid, ops_mod.OperationList.validate_python(prefix),
+                                                SelectionScope(), lock=False)
+            outcome.proposal = project.save_proposal(
+                candidate, SelectionScope(), instruction or 'Build the requested model', plan.explanation,
+                [EvidenceRef(kind='observation', ref=oid, summary='Source evidence for planned extraction')
+                 for oid in sorted({oid for op in prefix for oid in op.get('evidence', [])})],
+                plan.questions, run_id, project.revision(rid).validation, project.issues(rid),
+                kind='build', persist=False)
+    outcome.steps = client.calls - initial_calls
+    outcome.input_tokens = client.input_tokens - initial_input
+    outcome.output_tokens = client.output_tokens - initial_output
+    questions = [*plan.questions, *session.outcome.questions, *outcome.questions]
+    if coverage['deferred_records'] or (plan.map_points and deferred):
+        questions.append('The entity limit was reached; additional records remain available for a later stage.')
+    if not plan.map_points and deferred:
+        plan.deferred = list(dict.fromkeys([*plan.deferred, f'Point classification for {deferred} records']))
+    if not prefix and not detail:
+        questions.append('No entities could be extracted within this scope; clarify the source identifiers or scope.')
+    outcome.questions = list(dict.fromkeys(questions))
+    outcome.explanation = plan.explanation
+    if outcome.proposal:
+        proposal = outcome.proposal
+        proposal.selection = SelectionScope(source_regions=[
+            SourceRegion(source_id=sid, role='input',
+                         observation_ids=[o.id for o in selected if o.source_id == sid]
+                         if plan.record_filters or record_ids is not None else None)
+            for sid in source_ids])
+        supported = {oid for op in proposal.operations for oid in op.evidence or []}
+        coverage['matched_records'] = max(coverage['matched_records'],
+                                          sum(o.id in supported for o in selected))
+        coverage['unmatched_records'] = len(selected) - coverage['matched_records']
+        counts = Counter(c.entity_kind for c in proposal.changes if c.change == 'created')
+        summary = proposal.build_summary or {
+            'title': plan.explanation, 'records': len(observations), 'already_modeled': 0,
+            'parse': {'pattern': None, 'description': 'Verified extraction rules from the modeling plan',
+                      'coverage': coverage['matched_records'] / max(1, len(selected)),
+                      'unparsed_examples': [], 'explanation': plan.explanation},
+            'point_mappings': [], 'equipment_mappings': [], 'mapped_tokens': 0, 'token_count': 0,
+            'unmapped_records': 0,
+        }
+        summary.update(plan=plan.model_dump(), coverage=coverage, budget=client.summary(),
+                       entities_created=sum(n for kind, n in counts.items() if kind != 'relationship'),
+                       equipment_created=counts['equipment'],
+                       points_created=counts['point'],
+                       sources=[{'id': sid, 'filename': project.source(sid).filename} for sid in source_ids])
+        proposal.build_summary = summary
+        proposal.questions = list(dict.fromkeys([*proposal.questions, *outcome.questions]))
+        proposal.notes.extend(['Deferred: ' + item for item in plan.deferred])
+        proposal.explanation = plan.explanation
+        if persist:
+            cancel.check()
+            project._put_proposal(proposal)
+    return outcome
+
+
+def run_point_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: str, source_ids: list[str],
+              instruction: str, run_id: str | None, progress: Progress, cancel: CancelToken,
               evidence_context: str = "", persist: bool = True, source_evidence: list | None = None,
-              record_ids: set[str] | None = None) -> BuildOutcome:
+              record_ids: set[str] | None = None, prefix_operations: list[dict] | None = None,
+              parse_selected_only: bool = False, point_targets: dict[str, set[str]] | None = None) -> BuildOutcome:
     """``record_ids``: build only these records (the rows the person picked); the naming convention is
     still worked out from all of the sources' records not yet in the model."""
     s = Session(project, llm, guidance, rid, progress, cancel, evidence_context, source_evidence)
@@ -389,7 +554,8 @@ def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: st
         if not any(r.obs.source_id == sid for r in recs):
             continue
         # More examples give a better pattern: read it from every unbuilt record of the file.
-        spec, _, failed = _parse_source(s, [r for r in unbuilt if r.obs.source_id == sid], source.filename, instruction)
+        spec, _, failed = _parse_source(s, [r for r in (recs if parse_selected_only else unbuilt)
+                                          if r.obs.source_id == sid], source.filename, instruction)
         specs[sid] = spec
         failures.extend(failed)
     spec = next(iter(specs.values()))
@@ -406,6 +572,10 @@ def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: st
     tgroups = sorted(groups.values(), key=lambda g: -len(g.recs))
     for i, g in enumerate(tgroups):
         g.id = f"T{i + 1}"
+    if getattr(llm, 'plan', None) is not None:
+        progress('preflight', f'{len(tgroups)} point patterns require {(len(tgroups) + BATCH - 1) // BATCH} batches',
+                 {'point_tokens': len(tgroups), 'mapping_batches': (len(tgroups) + BATCH - 1) // BATCH,
+                  'budget': llm.summary()})
     watr = "watr" in vocab.namespaces
     if family == "brick":
         point_system = BRICK_POINTS + MAP_COMMON + AgentTools.catalog("brick")
@@ -441,6 +611,10 @@ def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: st
             if r.equip:
                 equip_tokens[r.equip].add(g.id)
     existing_equipment = {e.label: e.id for e in project.view(rid).equipment}
+    for op in prefix_operations or []:
+        if op['op'].startswith('create_') and op.get('type') and vocab.kind_of(
+            ops_mod.expand_term(vocab, op['type'])) == 'equipment':
+            existing_equipment[op['label']] = op['id']
     by_sig: dict[frozenset, list[str]] = defaultdict(list)
     for eq, toks in equip_tokens.items():
         if eq not in existing_equipment:
@@ -481,7 +655,20 @@ def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: st
     before = project.revision(rid)
     before_issues = project.issues(rid)
     for round_ in range(2):
-        ops, plan = _build_ops(project, rid, tgroups, egroups, existing_equipment)
+        ops, plan = _build_ops(project, rid, tgroups, egroups, existing_equipment, getattr(llm, 'plan', None),
+                               point_targets)
+        ops = [*(prefix_operations or []), *ops]
+        if getattr(llm, 'limits', None) is not None:
+            from .planning import limit_operations
+            clipped = limit_operations(ops, llm.limits.build_max_entities)
+            if len(clipped) < len(ops):
+                note = 'The entity limit was reached; additional detail remains deferred.'
+                if note not in s.outcome.questions:
+                    s.outcome.questions.append(note)
+                ops = clipped
+                kept = {op.get('id') for op in ops if op['op'].startswith('create_')}
+                plan['equipment'] = {key: value for key, value in plan['equipment'].items() if key in kept}
+                plan['points'] = {key: value for key, value in plan['points'].items() if key in kept}
         progress("candidate", f"Building a candidate model with {len(ops)} operations", {})
         cand = project.build_candidate(rid, ops_mod.OperationList.validate_python(ops), SelectionScope(), lock=False)
         progress("validated", f"Validated: {cand.summary.violations} problem(s)", {"conforms": cand.summary.conforms})
@@ -506,7 +693,7 @@ def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: st
                                 summary=f"BuildingMOTIF skill {guidance.version}: point-list workflow"))
     explanation = (f"Read the records with {summary['parse']['description']} and mapped "
                    f"{summary['mapped_tokens']} of {len(tgroups)} distinct point tokens to verified terms.")
-    s.outcome.questions = plan.get('questions', [])
+    s.outcome.questions = list(dict.fromkeys([*s.outcome.questions, *plan.get('questions', [])]))
     s.outcome.explanation = explanation
     cancel.check()
     s.outcome.proposal = project.save_proposal(
@@ -519,20 +706,49 @@ def run_build(project: Project, llm: LLMClient, guidance: SkillGuidance, rid: st
 def _map_batch(s: Session, system: str, msgs: list[dict], items: dict[str, Any], fields: list[str], what: str) -> None:
     """Ask for mappings, verify every term, and give one repair round with suggestions."""
     from .correction import suggest_terms
+    from .planning import BuildBudgetExceeded
 
+    s.cancel.check()
     schema = map_schema({f: None for f in fields})
+    key = s.checkpoint_key("mapping", [system, msgs, schema, what])
+    saved = s.project.store.get_meta(key)
+    if saved is not None:
+        for id_, item in items.items():
+            item.mapping = saved[id_]
+        s.progress("mapping", f"Reused saved mappings for {len(items)} {what} groups", {})
+        return
     vocab = s.vocab
     kinds = {"point_type": "point_class", "unit": "unit", "quantity_kind": "quantity_kind", "sensor_type": "sensor",
              "medium": "medium", "enumeration_kind": "enumeration", "process": "process", "type": "equipment"}
     pending = dict(items)
     for attempt in range(2):
-        data = s.ask_with_tools(system, msgs, schema, "map")
+        schema["properties"]["mappings"]["items"]["properties"]["id"]["enum"] = sorted(pending)
+        try:
+            data = s.ask_with_tools(system, msgs, schema, "map")
+        except BuildBudgetExceeded as exc:
+            for item in pending.values():
+                item.deferred = True
+            if str(exc) not in s.outcome.questions:
+                s.outcome.questions.append(str(exc))
+            s.progress('deferred', str(exc), {'groups': len(pending), 'kind': what})
+            break
+        except MappingAnswerError:
+            note = (f"The model did not finish mapping {len(pending)} {what} groups: "
+                    + ", ".join(pending) + ". These remain unclassified for review.")
+            s.outcome.questions.append(note)
+            s.progress("mapping", note, {"unmapped_ids": list(pending)})
+            break
         problems: list[str] = []
         unknown: list[tuple[str, str, str | None]] = []
+        answered: set[str] = set()
         for m in data.get("mappings") or []:
+            if not isinstance(m, dict):
+                problems.append("Each mapping must be an object with a requested id")
+                continue
             item = pending.get(str(m.get("id")))
             if item is None:
                 continue
+            answered.add(item.id)
             clean: dict[str, Any] = {}
             ok = True
             citations = m.get("evidence") or []
@@ -558,6 +774,13 @@ def _map_batch(s: Session, system: str, msgs: list[dict], items: dict[str, Any],
                     unknown.append((f, iri, kinds[f]))
                     ok = False
                     continue
+                scope = getattr(s.llm, 'plan', None)
+                if scope and f in ('type', 'point_type', 'sensor_type') and not any(
+                    vocab.is_a(iri, allowed) for allowed in scope.target_types
+                ):
+                    problems.append(f'{item.id}: {v!r} is outside the selected modeling scope')
+                    ok = False
+                    continue
                 clean[f] = iri
             required = "point_type" if s.vocab.family == "brick" and what == "point" else (
                 "point_kind" if what == "point" else "type")
@@ -566,18 +789,23 @@ def _map_batch(s: Session, system: str, msgs: list[dict], items: dict[str, Any],
                 pending.pop(item.id)
             elif ok:
                 pending.pop(item.id)  # deliberately left unmapped
-        if not problems or attempt == 1:
+        problems.extend(f"{id_}: missing mapping; supply verified fields or explicit nulls"
+                        for id_ in pending if id_ not in answered)
+        if not pending or not problems or attempt == 1:
             break
         msgs.append({"role": "user", "content":
-                     "These mappings use terms that are not in the vocabulary:\n- " + "\n- ".join(problems)
+                     "These mappings need correction:\n- " + "\n- ".join(problems)
                      + ("\n- " + "\n- ".join(suggest_terms(s.project, unknown)) if unknown else "")
                      + "\nAnswer again for just these ids, verifying terms with search_terms first."})
     mapped = sum(1 for i in items.values() if i.mapping)
+    if not pending:
+        s.cancel.check()
+        s.project.store.set_meta(key, {id_: item.mapping for id_, item in items.items()})
     s.progress("mapping", f"Mapped {mapped} of {len(items)} {what} {'tokens' if what == 'point' else 'groups'}", {})
 
 
 def _build_ops(project: Project, rid: str, tgroups: list[TokenGroup], egroups: list[EquipGroup],
-               existing_equipment: dict[str, str]) -> tuple[list[dict], dict]:
+               existing_equipment: dict[str, str], scope=None, point_targets=None) -> tuple[list[dict], dict]:
     vocab = project.vocab
     family = vocab.family
     ops: list[dict] = []
@@ -589,6 +817,8 @@ def _build_ops(project: Project, rid: str, tgroups: list[TokenGroup], egroups: l
             if rec.equip:
                 equipment_evidence[rec.equip].add(rec.obs.id)
     for g in egroups:
+        if g.deferred:
+            continue
         for eq in g.equipment:
             etype = (g.mapping or {}).get("type")
             if etype is None:
@@ -596,6 +826,8 @@ def _build_ops(project: Project, rid: str, tgroups: list[TokenGroup], egroups: l
                     else "http://data.ashrae.org/standard223#Equipment"
                 t = vocab.term(fallback)
                 if t is None or t.abstract:
+                    continue
+                if scope and not any(vocab.is_a(fallback, allowed) for allowed in scope.target_types):
                     continue
                 etype = fallback
             ref = f"new:e{len(equip_ref)}"
@@ -609,16 +841,30 @@ def _build_ops(project: Project, rid: str, tgroups: list[TokenGroup], egroups: l
             plan["equipment"][ref] = g.id
     by_point, conflicts, point_index = {}, set(), 0
     for g in tgroups:
+        if g.deferred:
+            continue
         for r in g.recs:
             m = g.mapping
             if m is None and family != "brick":
                 continue  # 223P points need a kind; leave the record unresolved
-            ref = f"new:p{point_index}"
+            targets = (point_targets or {}).get(r.obs.id, set())
+            if len(targets) > 1:
+                plan.setdefault('questions', []).append(
+                    f'{r.name} supports multiple planned points; clarify which point to classify. '
+                    f'Evidence: {r.obs.id}.')
+                continue
+            ref = next(iter(targets)) if targets else f"new:p{point_index}"
             point_index += 1
-            op: dict[str, Any] = {"op": "create_point", "id": ref, "label": r.name, "evidence": [r.obs.id]}
+            op: dict[str, Any] = {"op": "update_point" if targets else "create_point", "id": ref,
+                                  "evidence": [r.obs.id]}
+            if not targets:
+                op['label'] = r.name
             if r.equip and r.equip in equip_ref:
                 op["equipment"] = equip_ref[r.equip]
             if family == "brick":
+                fallback = "https://brickschema.org/schema/Brick#Point"
+                if not m and scope and not any(vocab.is_a(fallback, allowed) for allowed in scope.target_types):
+                    continue
                 op["point_type"] = (m or {}).get("point_type") or "https://brickschema.org/schema/Brick#Point"
                 if m and m.get("unit"):
                     op["unit"] = m["unit"]
@@ -648,11 +894,10 @@ def _build_ops(project: Project, rid: str, tgroups: list[TokenGroup], egroups: l
 
 
 def _entity_groups(cand, plan: dict) -> dict[str, str]:
-    """Map created entity ids back to their token/equipment group ids."""
-    created = [op.id for op in cand.ops if op.op.startswith("create_")]
-    refs = [*plan["equipment"].keys(), *plan["points"].keys()]
+    """Map both created and enriched entities back to their mapping groups."""
+    minted = {placeholder: eid for eid, (placeholder, _) in cand.ops.minted.items()}
     groups = {**plan["equipment"], **plan["points"]}
-    return {eid: groups[ref] for eid, ref in zip(created, refs)}
+    return {minted.get(ref, ref): group for ref, group in groups.items()}
 
 
 def _pattern_failures(cand, plan: dict, tgroups: list[TokenGroup], egroups: list[EquipGroup]) -> dict[str, list[str]]:

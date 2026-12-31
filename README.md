@@ -54,6 +54,19 @@ Each tool call consumes one step, and the last step must propose. `max_repairs`
 cap is `max_steps + max_repairs`. These settings apply to chat, proposal revisions,
 document builds, and each autofix group. Restart the backend after changing them.
 
+Builds inventory the evidence and choose a modeling scope before extraction. Reusable
+patterns produce a first draft; detailed point classification is an optional enrichment
+stage selected by the request. The proposal shows its scope, coverage, and deferred work.
+Follow-ups can expand selected parts while retaining the draft's identities and citations.
+
+The shared build limits under `[agent]` are `build_max_calls` (32),
+`build_max_tokens` (150000 input and output tokens), and `build_max_entities` (2000
+new entity operations). Requests reserve estimated tokens before dispatch; provider usage
+replaces the estimate afterward. Already dispatched requests finish, so unexpected
+provider overhead can exceed the token limit. Completed extraction and mapping stages
+are checkpointed. A limit returns the available draft and reports remaining work;
+it does not expand the scope or assert missing facts.
+
 **4. Start the app:**
 
 ```bash

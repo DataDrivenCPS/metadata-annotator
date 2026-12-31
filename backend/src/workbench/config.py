@@ -29,7 +29,7 @@ class ProviderConfig:
     # Unset: asked per model (llama-server router and OpenRouter list input modalities, a
     # single-model llama-server reports its projector, LiteLLM's catalog knows native routes).
     supports_images: bool | None = None
-    timeout_s: float = 300.0
+    timeout_s: float = 3600.0
     # Provider request fields for legacy kinds; LiteLLM SDK options for kind="litellm".
     request_options: dict = field(default_factory=dict)
     # Requests sent at once by work that can run in parallel (a source build's mapping batches).
@@ -126,9 +126,13 @@ DEFAULT_PROFILES = {
 class AgentConfig:
     max_steps: int = 8
     max_repairs: int = 2
+    build_max_calls: int = 32
+    build_max_tokens: int = 150000
+    build_max_entities: int = 2000
 
     def __post_init__(self) -> None:
-        for name, minimum in (("max_steps", 1), ("max_repairs", 0)):
+        for name, minimum in (("max_steps", 1), ("max_repairs", 0), ("build_max_calls", 1),
+                              ("build_max_tokens", 1), ("build_max_entities", 1)):
             value = getattr(self, name)
             if type(value) is not int or value < minimum:
                 raise ValueError(f"agent.{name} must be an integer >= {minimum}")

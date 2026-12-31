@@ -16,6 +16,7 @@ import logging
 import re
 import secrets
 import threading
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -620,6 +621,66 @@ class Project:
                 p.status = "stale"
         return [p for p in props if status is None or p.status == status]
 
+    def repair_proposal_identifiers(self, pid: str) -> ChangeProposal:
+        """Recover a legacy failed preview with colliding creation ids, without an LLM.
+
+        References to a duplicated id are ambiguous and must be resolved by a person.
+        This rebuilds a pending preview; it never publishes a model revision.
+        """
+        from .graph import new_id
+        with self.lock:
+            prop = self.proposal(pid)
+            if prop.status != 'failed':
+                raise ValueError('Identifier recovery is only for failed proposals')
+            if prop.base_revision != self.head():
+                raise StaleRevision(prop.base_revision, self.head())
+            raw = [op.model_dump(mode='json') for op in prop.operations]
+            counts = Counter(op.get('id') for op in raw if op['op'].startswith('create_'))
+            duplicates = {key for key, count in counts.items() if key and count > 1}
+            if not duplicates:
+                raise ValueError('This proposal has no colliding creation identifiers')
+            refs = {*ops_mod.REF_FIELDS, 'subject', 'object'}
+            for op in raw:
+                fields = refs | ({'id'} if not op['op'].startswith('create_') else set())
+                if any(op.get(field) in duplicates for field in fields):
+                    raise ValueError('References to colliding identifiers are ambiguous; review them before rebuilding')
+            used, seen, repaired = set(counts), set(), 0
+            for op in raw:
+                if not op['op'].startswith('create_'):
+                    continue
+                old = op['id']
+                if old in seen:
+                    fresh = new_id(ops_mod.kind_of_op_name(op['op']))
+                    while fresh in used or self.graph(self.head()).iri(fresh) is not None:
+                        fresh = new_id(ops_mod.kind_of_op_name(op['op']))
+                    op['id'] = fresh
+                    used.add(fresh)
+                    repaired += 1
+                seen.add(old)
+            candidate = self.build_candidate(prop.base_revision, OperationList.validate_python(raw),
+                                             prop.selection, lock=prop.kind != 'build')
+            by_observation = defaultdict(set)
+            for op in candidate.ops:
+                if op.op == 'create_point':
+                    for oid in op.evidence or []:
+                        by_observation[oid].add(op.id)
+            for issue in prop.followup_issues:
+                records = issue.get('details', {}).get('records')
+                if records:
+                    issue['affected_ids'] = sorted({eid for oid in records for eid in by_observation[oid]})
+            rebuilt = self.save_proposal(
+                candidate, prop.selection, prop.instruction, prop.explanation, prop.evidence, prop.questions,
+                prop.agent_run_id, self.revision(prop.base_revision).validation, self.issues(prop.base_revision),
+                kind=prop.kind, build_summary=prop.build_summary, followup_issues=prop.followup_issues,
+                parent_proposal_id=prop.parent_proposal_id, conversation=prop.conversation,
+                issue_dismissals=prop.issue_dismissals, drafting_notes=prop.drafting_notes,
+                left_out=prop.left_out, persist=False)
+            rebuilt.id, rebuilt.created_at = prop.id, prop.created_at
+            rebuilt.notes = list(dict.fromkeys([*prop.notes, *rebuilt.notes,
+                f'Rebuilt the preview after repairing {repaired} colliding entity identifiers. Review before applying.']))
+            self._put_proposal(rebuilt)
+            return rebuilt
+
     def apply_proposal(self, pid: str, automatic: bool = False) -> Revision:
         """Apply a proposal as a new revision. ``automatic``: applied by auto-fix after its checks
         passed, not confirmed by a person, so (like a build) it locks no fields."""
@@ -628,7 +689,8 @@ class Project:
             head = self.head()
             rebasing = prop.base_revision != head
             if prop.status not in ("pending", "stale"):
-                raise ValueError(f"proposal is {prop.status}")
+                detail = next((note for note in reversed(prop.notes) if note.startswith('Apply failed:')), '')
+                raise ValueError(f"proposal is {prop.status}" + (f': {detail}' if detail else ''))
             if automatic and rebasing:
                 raise StaleRevision(prop.base_revision, head)
             build = prop.kind == "build" or automatic
@@ -666,9 +728,11 @@ class Project:
                     prop.gate = self.gate(cand) if cand.diff.added or cand.diff.removed else None
                 else:
                     cand = self.build_candidate(head, prop.operations, prop.selection, lock=not build)
-            except OperationError:
+            except OperationError as exc:
                 if not rebasing:
                     prop.status = "failed"
+                    prop.notes.append('Apply failed: ' + '; '.join(exc.problems[:3])
+                                      + (f' ({len(exc.problems) - 3} more)' if len(exc.problems) > 3 else ''))
                     self._put_proposal(prop)
                 raise
             if not rebasing and cand.diff != prop.diff:

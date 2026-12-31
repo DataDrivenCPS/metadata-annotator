@@ -568,6 +568,18 @@ export function ProposalPreview({ proposal, running: runningProp, title, applyLa
         {proposal.status === 'applied' && <button className="link" onClick={() => setExpanded(false)}>Hide</button>}
       </div>
 
+      {proposal.build_summary?.plan && <div className="proposal-notes">
+        <p><strong>Modeling scope:</strong> {proposal.build_summary.plan.explanation}</p>
+        {proposal.build_summary.coverage && <p className="muted">
+          {proposal.build_summary.coverage.matched_records.toLocaleString()} of{' '}
+          {proposal.build_summary.coverage.selected_records.toLocaleString()} selected records support this draft.
+          {proposal.build_summary.coverage.unmatched_records > 0 && ' Remaining records are available for further modeling.'}
+        </p>}
+        {proposal.build_summary.plan.deferred.length > 0 && <p className="muted">
+          Deferred: {proposal.build_summary.plan.deferred.join('; ')}
+        </p>}
+      </div>}
+
       {lines.length > 0 && <div className="proposal-changes">
         <ul>{(allLines ? lines : lines.slice(0, FACE_LINES)).map((l) => (
           <li key={l.id} className={`change-line ${l.change}`} title="Select and inspect"

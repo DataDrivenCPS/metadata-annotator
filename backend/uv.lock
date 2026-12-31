@@ -6,6 +6,12 @@ resolution-markers = [
     "python_full_version < '3.12'",
 ]
 
+[manifest]
+overrides = [
+    { name = "ontoenv", specifier = ">=0.7.0rc2" },
+    { name = "pyshifty", specifier = ">=0.7.0a1" },
+]
+
 [[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
@@ -1621,20 +1627,20 @@ wheels = [
 
 [[package]]
 name = "ontoenv"
-version = "0.6.4"
+version = "0.7.0rc2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "oxrdflib" },
     { name = "rdflib" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c7/99/8cd571aa5b9df44616e2decd44904e843318106e9a7287e698c5c062b740/ontoenv-0.6.4.tar.gz", hash = "sha256:2654c300ae643eb7fffe9b3661a4c9463a0badefbc5114486b56d8a2729bafdf", size = 1299592, upload-time = "2026-09-09T18:58:30.129Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/60/cf/c38489c5fe2e2675f9bda02ff633af236573eeb19c9320a4a9586417a109/ontoenv-0.7.0rc2.tar.gz", hash = "sha256:6893e8518516026972fb96bfc2dd14a3cb27308e178c2643af365f7bc90ffa8a", size = 1390038, upload-time = "2026-11-21T22:29:43.312Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/10/bdbd5cfc5c59bd4f479b4e7947955f1ae437ae11fc7578ef8576db14a2dd/ontoenv-0.6.4-cp311-abi3-macosx_10_14_x86_64.macosx_11_0_arm64.macosx_10_14_universal2.whl", hash = "sha256:0536bf8fa8d1e412ccb73c8408bbb13ad2b0febbe7a8bc19b3fc0c606fe244d6", size = 14184687, upload-time = "2026-09-09T18:58:17.492Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/a7/5cebae6eec06bf09cfa54753b41ab30323b91ebe354a4181336684066cfb/ontoenv-0.6.4-cp311-abi3-macosx_10_14_x86_64.whl", hash = "sha256:3899e00b6a24ef5e11d3ec1ce4b364d63d642664e47a2170e6a4d28cb23cfe63", size = 7292446, upload-time = "2026-09-09T18:58:20.255Z" },
-    { url = "https://files.pythonhosted.org/packages/d7/b1/d0916b3e2c1e67e543a27d8e6428c04dffd030adbc229797c94b189ad6af/ontoenv-0.6.4-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:875f184abe4f29b23505931d8d717ae6060287264293659b8414a5d43689aa83", size = 6951033, upload-time = "2026-09-09T18:58:22.024Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/68/ee2b727b6f56f81553aee1ebff0c728acc31ac9e725beff5305367781380/ontoenv-0.6.4-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:1b09aba21483f3253eda35d50573f1fcfb660a64bcc6d0c1b0d9555cf6641870", size = 6480329, upload-time = "2026-09-09T18:58:23.791Z" },
-    { url = "https://files.pythonhosted.org/packages/30/13/6c329bb518eac125b90ce61e227d5ca871281524741ae4fdec087cbc40e2/ontoenv-0.6.4-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:2684757ad2ef2b0723c6381e874638c0240720062be428b00ed1a04672c1ec04", size = 6941446, upload-time = "2026-09-09T18:58:25.562Z" },
-    { url = "https://files.pythonhosted.org/packages/89/86/1060cf023513b46aa18957b8aabd07e0d6a2c0ae239e2f5a42535884eced/ontoenv-0.6.4-cp311-abi3-win_amd64.whl", hash = "sha256:2cea5c1ad5b8a3cc2cc7901386447711f303e5863064650ff9e57b2fb8738d8e", size = 6527438, upload-time = "2026-09-09T18:58:27.159Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/5e/dcb910ee27805defc310d82fb5d92b46c852c13adb3829fba8d8fb5ebc2b/ontoenv-0.7.0rc2-cp311-abi3-macosx_10_14_universal2.macosx_10_14_x86_64.macosx_11_0_arm64.whl", hash = "sha256:2726fd726dcdafca96335829ee57be555d0a9cbdd8eaa6b4bd58be78d0625f5e", size = 15190321, upload-time = "2026-11-21T22:29:31.427Z" },
+    { url = "https://files.pythonhosted.org/packages/17/57/12897272b2621f5d21259006f2178d1272020b21262bde42c108b573c8d5/ontoenv-0.7.0rc2-cp311-abi3-macosx_10_14_x86_64.whl", hash = "sha256:afdd64394d0d0dd876bc2600c48da7fff468313ba4649870e644ce9bdf977041", size = 7801345, upload-time = "2026-11-21T22:29:33.788Z" },
+    { url = "https://files.pythonhosted.org/packages/82/64/f5b8e46f1bd0c11b337965702c9b1599b56ccb2353031edb163b52373ec4/ontoenv-0.7.0rc2-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:a8195538d0b960513c70f270bc0e0e91258e7363eacc1c8b4914dada6e364af2", size = 7450883, upload-time = "2026-11-21T22:29:35.673Z" },
+    { url = "https://files.pythonhosted.org/packages/51/8a/a66ac2a1d9ce57a71f1386fb406ce1a382d18abaa9be273b14de7b89a57d/ontoenv-0.7.0rc2-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:1a23d680e98ea92baea103ef44b82c67cf1db5d396ce2b934c695d9b4918f0ae", size = 6920311, upload-time = "2026-11-21T22:29:37.403Z" },
+    { url = "https://files.pythonhosted.org/packages/51/31/04b4176c0c5553f327f2d0343c80a3863f146299158d840c59c09975a901/ontoenv-0.7.0rc2-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ee4080dc6c2a184fe530ac436084a7f7452fd717c577b42b0bce45429db645e4", size = 7395569, upload-time = "2026-11-21T22:29:39.135Z" },
+    { url = "https://files.pythonhosted.org/packages/56/84/c3d12e0c50d8d1e857f2ca2c79164a8b04bb5ebd948dc20e23b70b84b647/ontoenv-0.7.0rc2-cp311-abi3-win_amd64.whl", hash = "sha256:20d9c0fbd99d1323b44b3a05699f8d70365f5855509941655f6a51fb8316b801", size = 6985083, upload-time = "2026-11-21T22:29:40.805Z" },
 ]
 
 [[package]]
@@ -2212,16 +2218,16 @@ wheels = [
 
 [[package]]
 name = "pyshifty"
-version = "0.4.4"
+version = "0.7.0a1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c5/d8/e14050ed86f21860eaa208aa4edb0dea3f93350c621d780546e63653eea7/pyshifty-0.4.4.tar.gz", hash = "sha256:7bd340b7db85775bde7cda73d40cd733d986c10a44eb0b7fc17376d17be45f08", size = 480135, upload-time = "2026-09-02T20:50:10.535Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/46/02/65e76f64f383e9e52bcc243f258a3dce23c1a0f53b3d918f437d1aae3199/pyshifty-0.7.0a1.tar.gz", hash = "sha256:cdf3a477d63470f0f075daaf473ec1f348bb31b2224548bbd0523ccd58a21f92", size = 691423, upload-time = "2026-11-17T16:59:26.654Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/45/b2/e24853691e05b159037e7ee5598e3d2be887207e95eef3c5547f4dee72a0/pyshifty-0.4.4-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:252c66e92fb466f6f68fcde87024eb7a845014faacd1e57c4a1fe49c54492869", size = 3459715, upload-time = "2026-09-02T20:49:58.028Z" },
-    { url = "https://files.pythonhosted.org/packages/b9/67/a3a6d56e730ee08199f44a5f6333f145b5a7972793bbb5130f2cba3f3bfa/pyshifty-0.4.4-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:0f1088c63458472d8d0069e74cfe4c52f53684e9ff838b04fc5d5392697bacb6", size = 3623928, upload-time = "2026-09-02T20:50:00.408Z" },
-    { url = "https://files.pythonhosted.org/packages/6a/0c/6cc78d9ef9a712b1d0e8a685df70a654f2273faf039f12200dc66644fd24/pyshifty-0.4.4-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:e711c9920dd9f0e06c7cce1525fc9e5997dcdccac22d79ae77f2e4a02d7324bc", size = 3828221, upload-time = "2026-09-02T20:50:02.51Z" },
-    { url = "https://files.pythonhosted.org/packages/14/13/8e2cb06bcf9078edc379cbaff0b96823d5afd060e90d8d8bd792b2ef975d/pyshifty-0.4.4-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:10fc3651e6440ce51cdad2505e08c1c7b002df46e8302928eec5c4d36e45ecf7", size = 3622947, upload-time = "2026-09-02T20:50:04.829Z" },
-    { url = "https://files.pythonhosted.org/packages/f5/f2/2866c2a003ea33870cf88e8fd4e1608b23129045adfac70fa9cfb7dc0126/pyshifty-0.4.4-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:2dc7c33caad5888ae0a2f0667b1ad0e8af47a072a784afe2c0f8cb7879d9761f", size = 3828019, upload-time = "2026-09-02T20:50:06.809Z" },
-    { url = "https://files.pythonhosted.org/packages/66/b1/5eb73a17a42a3472a882deaf3d666b0f4ff977d8880f976a804cb22d2035/pyshifty-0.4.4-cp39-abi3-win_amd64.whl", hash = "sha256:90ad19ba29d1726111044d8f7befccb7dd7443d865c18b8b10b6c43842c4de04", size = 3830722, upload-time = "2026-09-02T20:50:08.82Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/c8/f1ac71843782a47acc74fc749c987a8de5a4467386297e71f0465c630224/pyshifty-0.7.0a1-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:19991845a793726d0c6086bb79cb01876a37321897aae7d5f5a6a465ea4a9f24", size = 6152723, upload-time = "2026-11-17T16:59:15.354Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/79/7ac16686783f9ceb83f4fdf0fc5fe8a747be14502740f69fcf388bc92c77/pyshifty-0.7.0a1-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8f4d996055c7cd9da08728b914ab042f4fea2bb817ec9dbfbb49803092237f87", size = 6384590, upload-time = "2026-11-17T16:59:17.436Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/31/16cc75b4fba31b60031aefb857858315c4725819a1aac238099b36a38d7d/pyshifty-0.7.0a1-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:9d43986e3869efeeb18cf5eb9143a18289a5b44b8a4470a904d6d4ddac627010", size = 6791768, upload-time = "2026-11-17T16:59:19.552Z" },
+    { url = "https://files.pythonhosted.org/packages/59/a2/00256a132d44861852d3f7bc6ec0ad5db9e8ceeba6c012c40ff41c2e1d99/pyshifty-0.7.0a1-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:6efb31bd28d3182d46ebd7f9c658e871322cada30a0a2face83188d17b23d898", size = 6383324, upload-time = "2026-11-17T16:59:21.364Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/6d/1456cf3e7999825c505cfa67ad2d40fdced041c691f15ad2b99efa7108ee/pyshifty-0.7.0a1-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:789995cc819edd38c746ce1689460c8ae36edbe73dbe278bb0267a95035ba533", size = 6790820, upload-time = "2026-11-17T16:59:23.064Z" },
+    { url = "https://files.pythonhosted.org/packages/27/dd/fed490d9a2e7b67a5deafdbd215295fa2a56ed36b23b1ea11689dde33915/pyshifty-0.7.0a1-cp39-abi3-win_amd64.whl", hash = "sha256:6dcd621e98047766d1b63b160c2589d8134a41a66c509a1d4da27b5cca5df9d1", size = 6912956, upload-time = "2026-11-17T16:59:24.834Z" },
 ]
 
 [[package]]
@@ -2923,9 +2929,11 @@ dependencies = [
     { name = "fastembed" },
     { name = "httpx" },
     { name = "litellm" },
+    { name = "ontoenv" },
     { name = "pillow" },
     { name = "pydantic" },
     { name = "pypdfium2" },
+    { name = "pyshifty" },
     { name = "python-multipart" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -2943,9 +2951,11 @@ requires-dist = [
     { name = "fastembed", specifier = ">=0.9.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "litellm", specifier = ">=1.104.0" },
+    { name = "ontoenv", specifier = ">=0.7.0rc2" },
     { name = "pillow", specifier = ">=10" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "pypdfium2", specifier = ">=4.30" },
+    { name = "pyshifty", specifier = ">=0.7.0a1" },
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
 ]

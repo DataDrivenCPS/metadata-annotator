@@ -15,6 +15,60 @@ def ops(*raw):
     return OperationList.validate_python(list(raw))
 
 
+def test_id_allocation_avoids_live_batch_and_explicit_future_ids(workspace, monkeypatch):
+    p = workspace.create('Identifier allocation', 'brick')
+    p.edit(p.head(), ops({'op': 'create_equipment', 'id': 'eq-live', 'label': 'Live', 'type': 'brick:AHU'}))
+    sequence = iter(['eq-live', 'eq-later', 'eq-first', 'eq-first', 'eq-second'])
+    monkeypatch.setattr('workbench.operations.new_id', lambda kind: next(sequence))
+    candidate = p.build_candidate(p.head(), ops(
+        {'op': 'create_equipment', 'id': 'new:first', 'label': 'First', 'type': 'brick:AHU'},
+        {'op': 'create_equipment', 'id': 'new:second', 'label': 'Second', 'type': 'brick:AHU'},
+        {'op': 'create_equipment', 'id': 'eq-later', 'label': 'Later', 'type': 'brick:AHU'}))
+    assert [op.id for op in candidate.ops] == ['eq-first', 'eq-second', 'eq-later']
+    assert p.build_candidate(p.head(), candidate.ops).diff == candidate.diff
+
+
+def test_failed_collision_preview_can_be_rebuilt_and_applied_without_model_calls(workspace):
+    p = workspace.create('Recover preview', 'brick')
+    base = p.head()
+    candidate = p.build_candidate(base, ops(
+        {'op': 'create_point', 'label': 'First', 'point_type': 'brick:Temperature_Sensor'},
+        {'op': 'create_point', 'label': 'Second', 'point_type': 'brick:Temperature_Sensor'}))
+    prop = p.save_proposal(candidate, SelectionScope(), 'Build', '', [], [], None,
+                           p.revision(base).validation, p.issues(base), kind='build')
+    prop.operations[1].id = prop.operations[0].id
+    p._put_proposal(prop)
+    with pytest.raises(OperationError):
+        p.apply_proposal(prop.id)
+    assert p.proposal(prop.id).status == 'failed'
+    with pytest.raises(ValueError, match='already exists'):
+        p.apply_proposal(prop.id)
+    repaired = p.repair_proposal_identifiers(prop.id)
+    assert repaired.id == prop.id and repaired.status == 'pending' and p.head() == base
+    assert len({op.id for op in repaired.operations}) == 2
+    assert any('1 colliding' in note for note in repaired.notes)
+    assert p.build_candidate(base, repaired.operations, lock=False).diff == repaired.diff
+    rev = p.apply_proposal(prop.id)
+    assert {point.label for point in p.view(rev.id).points} == {'First', 'Second'}
+
+
+def test_identifier_recovery_refuses_ambiguous_references(workspace):
+    p = workspace.create('Ambiguous collision', 'brick')
+    base = p.head()
+    candidate = p.build_candidate(base, ops(
+        {'op': 'create_equipment', 'label': 'First', 'type': 'brick:AHU'},
+        {'op': 'create_equipment', 'label': 'Second', 'type': 'brick:AHU'}))
+    prop = p.save_proposal(candidate, SelectionScope(), 'Build', '', [], [], None,
+                           p.revision(base).validation, p.issues(base), kind='build')
+    prop.operations[1].id = prop.operations[0].id
+    prop.operations.extend(ops({'op': 'update_equipment', 'id': prop.operations[0].id, 'label': 'Ambiguous'}))
+    prop.status = 'failed'
+    p._put_proposal(prop)
+    with pytest.raises(ValueError, match='ambiguous'):
+        p.repair_proposal_identifiers(prop.id)
+    assert p.proposal(prop.id).status == 'failed' and p.head() == base
+
+
 def test_import_projects_sample(sample_project):
     view = sample_project.view(sample_project.head())
     assert len(view.equipment) == 7

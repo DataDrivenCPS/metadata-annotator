@@ -99,6 +99,9 @@ def test_usage_endpoint_returns_all_recorded_runs(tmp_path, monkeypatch, registr
         }
     finally:
         app.state.runs.pool.shutdown()
+        # Native validators must finish loading before interpreter shutdown.
+        for name in registry.vocabularies:
+            registry.get(name, wait=120)
 
 
 def test_choice_only_response_is_visible_in_chat_and_history(manager):

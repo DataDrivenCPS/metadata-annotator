@@ -604,7 +604,12 @@ class Vocabulary:
                   "quantitykind": str(QK), "qk": str(QK)}.get(prefix)
             direct = self.terms.get(q) or (self.terms.get(ns + local) if ns else None)
             if direct and (not kinds or direct.kind in kinds):
-                exact = [direct]
+                if direct.deprecated and not include_deprecated:
+                    replacement = self.terms.get(direct.replaced_by)
+                    if replacement and not replacement.deprecated and (not kinds or replacement.kind in kinds):
+                        exact = [replacement]
+                else:
+                    exact = [direct]
             q = local if ns else q
         words = [w for w in re.split(r"[^a-z0-9]+", q.lower()) if w]
         if not words:
@@ -746,11 +751,11 @@ class Vocabulary:
         ``AlgebraicValidationContext`` wraps, called directly). Reusable for witnesses and gating."""
         if self._shapes_bytes is None:
             raise RuntimeError("vocabulary not loaded")
-        import shifty
+        from shifty.experimental.repair import RepairSession
 
         payload = data.serialize(format="turtle", encoding="utf-8")
         with self._repair_lock:
-            return shifty.RepairSession(self._shapes_bytes, payload)
+            return RepairSession(self._shapes_bytes, payload)
 
     def repair_witnesses(self, session) -> list[dict]:
         """Per failing (focus, statement): the failing leaves, the missing edges, the offending

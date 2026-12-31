@@ -3,7 +3,7 @@
 import pytest
 
 from test_agent import ScriptedLLM
-from workbench.agent.build import Rec, apply_spec, run_build
+from workbench.agent.build import Rec, apply_spec, run_point_build as run_build
 from workbench.agent.correction import run_correction
 from workbench.agent.guidance import SkillGuidance
 from workbench.config import load_settings
@@ -195,3 +195,104 @@ def test_cancelled_build_cannot_save_a_validated_draft(workspace):
         run_build(p, llm, SkillGuidance(load_settings().skill_dir), base, [src.id], "", None,
                   cancel_on_validation, token)
     assert not p.proposals() and p.head() == base
+
+
+def test_mapping_final_answer_disables_tools_and_retries_invalid_action(workspace, monkeypatch):
+    import copy
+    from workbench.agent import build
+
+    monkeypatch.setattr(build, 'MAX_TOOL_STEPS', 1)
+    executed = []
+    monkeypatch.setattr(build, '_call_tool', lambda *args: executed.append(args[1]) or [])
+    llm = ScriptedLLM([
+        {'action': 'search_terms', 'args': {'query': 'temperature'}},
+        {'action': 'search_terms', 'args': {'query': 'temperature'}},
+        {'action': 'map', 'mappings': [{'id': 'T1', 'point_type': None}]},
+    ])
+    schemas = []
+    complete = llm.complete_json
+
+    def capture(system, messages, schema, **kwargs):
+        schemas.append(copy.deepcopy(schema))
+        return complete(system, messages, schema, **kwargs)
+
+    llm.complete_json = capture
+    p = workspace.create('Final map', 'brick')
+    s = build.Session(p, llm, SkillGuidance(load_settings().skill_dir), p.head(), lambda *_: None, CancelToken())
+    result = s.ask_with_tools('Map T1', [{'role': 'user', 'content': 'T1: temperature'}],
+                              build.map_schema({'point_type': None}), 'map')
+    assert result['action'] == 'map' and executed == ['search_terms']
+    assert s.outcome.steps == 3
+    for schema in schemas[1:]:
+        assert schema['properties']['action']['enum'] == ['map']
+        assert schema['required'] == ['action', 'mappings']
+        assert 'args' not in schema['properties']
+
+
+def test_failed_mapping_batch_is_reviewable_and_completed_batches_survive_retry(workspace, monkeypatch):
+    from workbench.agent import build
+
+    monkeypatch.setattr(build, 'MAX_TOOL_STEPS', 0)
+    monkeypatch.setattr(build, 'BATCH', 1)
+    p = workspace.create('Resume mappings', 'brick')
+    source = p.add_source('points.csv', b'Name\nA1:Temp\nA1:Flow\n')
+    p.confirm_csv_mapping(source.id, CsvImportConfig(layout='row_points', delimiter=',', header_row=0,
+                                                    first_data_row=1, name_column=0))
+    guidance = SkillGuidance(load_settings().skill_dir)
+    spec = {'pattern': r'(?P<equipment>A\d+):(?P<point>.+)', 'equipment_from': 'group:equipment',
+            'token_from': 'group:point', 'units_from': 'none'}
+    temp = {'action': 'map', 'mappings': [{'id': 'T1', 'point_type': 'brick:Zone_Air_Temperature_Sensor'}]}
+    flow = {'action': 'map', 'mappings': [{'id': 'T2', 'point_type': 'brick:Air_Flow_Sensor'}]}
+    equipment = {'action': 'map', 'mappings': [{'id': 'G1', 'type': 'brick:AHU'}]}
+    tool = {'action': 'search_terms', 'args': {'query': 'flow'}}
+    first = run_build(p, ScriptedLLM([spec, temp, tool, tool, equipment]), guidance, p.head(), [source.id], '', None,
+                      lambda *_: None, CancelToken())
+    assert first.proposal and first.proposal.build_summary['unmapped_records'] == 1
+    assert any('unclassified for review' in question for question in first.questions)
+    events = []
+    retry = ScriptedLLM([flow, equipment])
+    second = run_build(p, retry, guidance, p.head(), [source.id], '', None,
+                       lambda *event: events.append(event), CancelToken())
+    assert second.steps == 2 and second.proposal.build_summary['mapped_tokens'] == 2
+    assert not second.questions and not retry.steps
+    assert any('Reused saved naming convention' in event[1] for event in events)
+    assert any('Reused saved mappings' in event[1] for event in events)
+    # A changed request must not reuse the earlier interpretation.
+    changed = ScriptedLLM([spec, temp, flow, equipment])
+    outcome = run_build(p, changed, guidance, p.head(), [source.id], 'Verify the units', None,
+                        lambda *_: None, CancelToken())
+    assert outcome.steps == 4 and not changed.steps
+    assert p.head() == first.proposal.base_revision
+
+
+def test_incomplete_mapping_answer_requests_only_missing_ids(workspace):
+    from workbench.agent import build
+
+    p = workspace.create('Missing mappings', 'brick')
+    llm = ScriptedLLM([
+        {'action': 'map', 'mappings': [{'id': 'T1', 'point_type': 'brick:Zone_Air_Temperature_Sensor'}]},
+        {'action': 'map', 'mappings': [{'id': 'T2', 'point_type': None}]},
+    ])
+    s = build.Session(p, llm, SkillGuidance(load_settings().skill_dir), p.head(), lambda *_: None, CancelToken())
+    groups = {id_: build.TokenGroup(id_, token, None) for id_, token in [('T1', 'Temp'), ('T2', 'Unknown')]}
+    build._map_batch(s, 'Map tokens', [{'role': 'user', 'content': 'T1: Temp; T2: Unknown'}],
+                     groups, ['point_type'], 'point')
+    assert groups['T1'].mapping and groups['T2'].mapping is None
+    assert 'T2: missing mapping' in llm.seen[1][-1]['content']
+    assert s.outcome.steps == 2
+
+
+def test_unreduced_point_names_stop_before_mapping(workspace):
+    p = workspace.create('Poor naming convention', 'brick')
+    source = p.add_source('points.csv', ('Name\n' + '\n'.join(f'A{i}:Temp' for i in range(100))).encode())
+    p.confirm_csv_mapping(source.id, CsvImportConfig(layout='row_points', delimiter=',', header_row=0,
+                                                    first_data_row=1, name_column=0))
+    spec = {'pattern': None, 'equipment_from': 'none', 'token_from': 'name'}
+    llm = ScriptedLLM([spec, spec, spec])
+    events = []
+    with pytest.raises(LLMError, match='Stopped before mapping'):
+        run_build(p, llm, SkillGuidance(load_settings().skill_dir), p.head(), [source.id], '', None,
+                   lambda *event: events.append(event), CancelToken())
+    assert len(llm.seen) == 3 and not llm.steps
+    assert not any(event[0] == 'mapping' for event in events)
+    assert not p.proposals()

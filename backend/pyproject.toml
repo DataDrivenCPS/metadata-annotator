@@ -12,9 +12,11 @@ dependencies = [
     "fastembed>=0.9.1",
     "httpx>=0.28.1",
     "litellm>=1.104.0",
+    "ontoenv>=0.7.0rc2",
     "pillow>=10",
     "pydantic>=2.13.5",
     "pypdfium2>=4.30",
+    "pyshifty>=0.7.0a1",
     "python-multipart>=0.0.32",
     "uvicorn[standard]>=0.54.0",
 ]
@@ -30,6 +32,13 @@ build-backend = "uv_build"
 dev = [
     "playwright>=1.63.0",
     "pytest>=9.1.1",
+]
+
+[tool.uv]
+# The pinned BuildingMOTIF revision still caps these engines at older releases.
+override-dependencies = [
+    "ontoenv>=0.7.0rc2",
+    "pyshifty>=0.7.0a1",
 ]
 
 [tool.pytest.ini_options]

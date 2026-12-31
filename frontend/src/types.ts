@@ -129,6 +129,10 @@ export interface BuildMapping {
   points?: string[]; process?: string | null
 }
 export interface BuildSummary {
+  plan?: { explanation: string; target_types: string[]; target_relations: string[]; map_points: boolean; deferred: string[] }
+  coverage?: { selected_records: number; matched_records: number; unmatched_records: number; deferred_records: number; entities: number; relations: number }
+  budget?: { calls: number; tokens: number; max_calls: number; max_tokens: number; max_entities: number }
+  entities_created?: number
   title: string; records: number; already_modeled: number
   revised?: boolean; revision_note?: string
   parse: { pattern: string | null; description: string; coverage: number; unparsed_examples: string[]; explanation: string }

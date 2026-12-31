@@ -1,13 +1,19 @@
 """Read source sets in batches and build one proposal without publishing intermediate drafts."""
 from __future__ import annotations
 
-from .build import BuildOutcome, run_build
+import copy
+import hashlib
+import json
+from dataclasses import asdict, replace
+
+from .build import BuildOutcome, Session, run_build
+from .planning import BudgetedClient, BuildBudgetExceeded, canonical_operations, make_plan
 from .correction import new_blocks, run_correction
 from .. import retrieval
 from ..documents import source_batches, source_context
 from ..llm import ImageInput, LLMError, context_window, reply_tokens
 from ..retrieval.evidence import Retrieved, retrieve, served_by_index
-from ..schemas import SelectionScope
+from ..schemas import ChangeProposal, SelectionScope
 
 NOTES_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -42,21 +48,39 @@ def read_source_set(project, llm, regions, instruction, progress, cancel):
     budget = max(2000, min(24000, context_window(llm) * 3 // 5))
 
     def ask(content, available, images=None):
-        cancel.check()
-        result = llm.complete_json(NOTES_SYSTEM, [{"role": "user", "content": content}], NOTES_SCHEMA,
-                                   images=images or None, cancel=cancel,
-                                   max_tokens=reply_tokens(context_window(llm)))
-        cancel.check()
-        usage.steps += 1
-        usage.input_tokens += result.input_tokens
-        usage.output_tokens += result.output_tokens
-        clean = []
-        for fact in result.data.get("facts", []):
-            refs = fact.get("evidence") or []
-            if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in available for ref in refs):
-                raise LLMError("Source notes must cite observation ids from the supplied evidence.")
-            clean.append(f"{', '.join(refs)}: {fact['text']}")
-        return clean, list(result.data.get("questions") or [])
+        schema = copy.deepcopy(NOTES_SCHEMA)
+        if available:
+            citations = schema["properties"]["facts"]["items"]["properties"]["evidence"]
+            citations.update(minItems=1, items={"type": "string", "enum": sorted(available)})
+        else:
+            schema["properties"]["facts"]["maxItems"] = 0
+        messages = [{"role": "user", "content": content}]
+        for attempt in range(2):
+            cancel.check()
+            result = llm.complete_json(NOTES_SYSTEM, messages, schema, images=images or None, cancel=cancel,
+                                       max_tokens=reply_tokens(context_window(llm)))
+            cancel.check()
+            usage.steps += 1
+            usage.input_tokens += result.input_tokens
+            usage.output_tokens += result.output_tokens
+            clean, invalid = [], False
+            for fact in result.data.get("facts", []):
+                refs = fact.get("evidence") or []
+                if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in available for ref in refs):
+                    invalid = True
+                    break
+                clean.append(f"{', '.join(refs)}: {fact['text']}")
+            if not invalid:
+                return clean, list(result.data.get("questions") or [])
+            if attempt == 0:
+                progress("sources", "Correcting source-note citations", {})
+                messages.extend([
+                    {"role": "assistant", "content": json.dumps(result.data)},
+                    {"role": "user", "content": "Each fact must cite at least one supplied observation id. "
+                     "Copy ids exactly from this list: " + json.dumps(sorted(available))
+                     + ". Return the complete corrected facts and questions. Omit facts without supporting evidence."},
+                ])
+        raise LLMError("Source notes must cite observation ids from the supplied evidence.")
 
     for index, batch in enumerate(batches, 1):
         progress("sources", f"Reading source evidence batch {index}/{len(batches)}", {"batch": index})
@@ -64,13 +88,22 @@ def read_source_set(project, llm, regions, instruction, progress, cancel):
         for ref in refs:
             evidence[ref.ref] = ref
         available = {ref.ref for ref in refs}
-        new_facts, new_questions = ask(f"The person requests: {instruction}\n\n{text}", available, images)
+        try:
+            new_facts, new_questions = ask(f"The person requests: {instruction}\n\n{text}", available, images)
+        except BuildBudgetExceeded as exc:
+            questions.append(str(exc))
+            progress('deferred', str(exc), {})
+            break
         facts.extend(new_facts)
         questions.extend(new_questions)
         if len('\n'.join(facts)) > budget:
-            facts, compressed_questions = ask(
-                "Condense these cited facts for the same request, preserving contradictions and exact ids.\n"
-                + '\n'.join(facts), set(evidence))
+            try:
+                facts, compressed_questions = ask(
+                    "Condense these cited facts for the same request, preserving contradictions and exact ids.\n"
+                    + '\n'.join(facts), set(evidence))
+            except BuildBudgetExceeded as exc:
+                questions.append(str(exc))
+                break
             questions.extend(compressed_questions)
     notes = '\n'.join(facts)
     questions = list(dict.fromkeys(questions))
@@ -93,7 +126,7 @@ def retrieved_for(project, llm, regions, query, progress, budget=None) -> Retrie
                      budget_chars=budget or retrieval_budget(llm), view=bool(getattr(llm, "supports_images", False)))
     if found.passages:
         progress("sources", f"Retrieved {found.passages} passage{'s' if found.passages != 1 else ''} "
-                            "from the indexed sources", {"passages": found.passages})
+                            "from the attached sources", {"passages": found.passages})
     return found
 
 
@@ -128,33 +161,44 @@ def request_query(project, rid, selection, instruction, prior_proposal=None) -> 
     return "\n".join(p for p in parts if p)
 
 
-def build_request(vocab) -> str:
-    """What a build from documents is asked to do. Drawings show flow as lines and arrows; without
-    being asked, models extracted only the equipment."""
-    return ("Build from the input sources in this batch: the equipment and unit processes, and the "
-            "connections between them. Each line or arrow joining two pieces of equipment in a drawing is "
-            "evidence of a connection: create_connection from the upstream equipment to the downstream one"
-            + (", with the medium it carries (browse_terms s223:Mix-Fluid lists them)" if vocab.family == "s223" else "")
-            + ". If a line's ends or direction are unclear, ask instead of guessing. Reconcile identifiers with "
-            "the pending draft and current model; avoid duplicates. Use reference facts to interpret inputs. ")
-
-
 def run_source_build(project, llm, guidance, rid, regions, instruction, run_id, progress, cancel, agent):
+    llm = llm if isinstance(llm, BudgetedClient) else BudgetedClient(llm, agent)
+    planning = Session(project, llm, guidance, rid, progress, cancel)
+    inputs = [r.source_id for r in regions if r.role == 'input']
+    try:
+        plan = make_plan(planning, inputs, project.point_records(
+            [sid for sid in inputs if project.source(sid).kind == 'csv']), instruction)
+    except BuildBudgetExceeded as exc:
+        planning.outcome.questions = [str(exc)]
+        planning.outcome.explanation = 'The build budget ended during planning; no changes were proposed.'
+        return planning.outcome
+    llm.plan = plan
     csv_ids = [r.source_id for r in regions if r.role == 'input' and project.source(r.source_id).kind == 'csv']
     # Indexed references are retrieved per input batch instead of being read in full.
     states = retrieval.statuses(project)
-    indexed_refs = [r for r in regions if r.role == 'reference' and served_by_index(project, r, states)]
+    indexed_refs = [r for r in regions if r.role == 'reference' and (
+        served_by_index(project, r, states) or (project.source(r.source_id).kind == 'csv'
+                                               and project.source(r.source_id).status == 'configured'))]
     documents = [r for r in regions if (project.source(r.source_id).kind != 'csv' or r.role == 'reference')
                  and r not in indexed_refs]
     input_docs = [r for r in documents if r.role == 'input' and project.source(r.source_id).kind != 'csv']
     batches = source_batches(project, input_docs, max_pages=4 if llm.supports_images else 8,
                              max_text=max(2000, min(12000, context_window(llm))))
-    # A small document-only build can use the original content directly. Cross-source
-    # interpretation and later batches need a shared set of cited facts first.
-    if csv_ids or any(r.role == 'reference' for r in documents) or len(batches) > 1:
-        notes, evidence, questions, outcome = read_source_set(project, llm, documents, instruction, progress, cancel)
+    # Supporting material gets only a share of the allowance. Input documents are
+    # extracted into drafts directly, so pre-reading a long file cannot consume the run.
+    references = [r for r in documents if r.role == 'reference']
+    if references:
+        notes_client = BudgetedClient(llm, replace(
+            agent, build_max_calls=max(1, agent.build_max_calls // 4),
+            build_max_tokens=max(1, agent.build_max_tokens // 4)))
+        notes, evidence, questions, outcome = read_source_set(
+            project, notes_client, references, instruction + '\n' + plan.instruction(), progress, cancel)
     else:
         notes, evidence, questions, outcome = '', [], [], BuildOutcome()
+    outcome.steps += planning.outcome.steps
+    outcome.input_tokens += planning.outcome.input_tokens
+    outcome.output_tokens += planning.outcome.output_tokens
+    questions.extend(plan.questions)
     passages: dict[str, str] = {}  # retrieved reference passages, kept as the build's source notes
 
     def references_for(query: str) -> Retrieved:
@@ -172,19 +216,20 @@ def run_source_build(project, llm, guidance, rid, regions, instruction, run_id, 
                     "role": r.role, "pages": r.pages} for r in regions]
     draft = None
     if csv_ids:
-        names = [o.content.get("name", "") for sid in csv_ids for o in project.observations(sid)[:100]]
+        names = [o.content.get("name", "") for o in project.point_records(csv_ids)[:100]]
         refs = references_for(instruction + "\n" + " ".join(names)) if indexed_refs else Retrieved()
         built = run_build(project, llm, guidance, rid, csv_ids, instruction, run_id, progress, cancel,
                           evidence_context="\n\n".join(t for t in (notes, refs.text) if t), persist=False,
-                          source_evidence=evidence)
+                          source_evidence=evidence, agent=agent, modeling_plan=plan)
         draft = built.proposal
         outcome.steps += built.steps
         outcome.input_tokens += built.input_tokens
         outcome.output_tokens += built.output_tokens
         questions.extend(built.questions)
-        draft.selection = selection
-        draft.evidence.extend(evidence)
-        draft.build_summary.update(source_notes=build_notes(), sources=source_info)
+        if draft:
+            draft.selection = selection
+            draft.evidence.extend(evidence)
+            draft.build_summary.update(source_notes=build_notes(), sources=source_info)
 
     for index, batch in enumerate(batches, 1):
         progress("sources", f"Building from source batch {index}/{len(batches)}", {"batch": index})
@@ -197,12 +242,35 @@ def run_source_build(project, llm, guidance, rid, regions, instruction, run_id, 
         if pictures:  # indexed reference pictures go with every batch, beside their passages
             images = [*images, *pictures]
             text += "\n\n" + picture_text
-        result = run_correction(
-            project, llm, guidance, rid, SelectionScope(source_regions=batch),
-            build_request(project.vocab) + instruction,
-            run_id, progress, cancel, prior_proposal=draft, build_from_sources=True, agent=agent,
-            persist=False, document_context=(text + '\n\nCited facts from selected sources:\n' + notes,
-                                              images, [*evidence, *batch_evidence]))
+        key = planning.checkpoint_key('document', [instruction, guidance.version, asdict(agent),
+                    [r.model_dump() for r in regions], text, notes,
+                    [ref.model_dump(mode='json') for ref in [*evidence, *batch_evidence]],
+                    [(image.media_type, hashlib.sha256(image.data).hexdigest()) for image in images],
+                    plan.model_dump(), [r.model_dump() for r in batch],
+                    canonical_operations([op.model_dump(mode='json') for op in draft.operations]) if draft else []])
+        saved = project.store.get_meta(key)
+        if saved:
+            result = BuildOutcome(proposal=ChangeProposal.model_validate(saved))
+            result.proposal.agent_run_id = run_id
+            progress('sources', 'Reused the saved source draft', {})
+        else:
+            try:
+                result = run_correction(
+                    project, llm, guidance, rid, SelectionScope(source_regions=batch),
+                    'Build only the entity types and relationships selected in the modeling plan. '
+                    'In drawings, visible lines/arrows can support selected connections; never infer '
+                    'topology from text proximity. Reconcile with the pending draft and current model.\n'
+                    + plan.instruction() + '\n' + instruction,
+                    run_id, progress, cancel, prior_proposal=draft, build_from_sources=True, agent=agent,
+                    persist=False, document_context=(text + '\n\nCited facts from selected sources:\n' + notes,
+                                                     images, [*evidence, *batch_evidence]), modeling_plan=plan)
+            except BuildBudgetExceeded as exc:
+                questions.append(str(exc))
+                progress('deferred', str(exc), {'remaining_batches': len(batches) - index + 1})
+                break
+            if result.proposal:
+                cancel.check()
+                project.store.set_meta(key, result.proposal.model_dump(mode='json'))
         outcome.steps += result.steps
         outcome.input_tokens += result.input_tokens
         outcome.output_tokens += result.output_tokens
@@ -228,6 +296,10 @@ def run_source_build(project, llm, guidance, rid, regions, instruction, run_id, 
                               {'role': 'assistant', 'text': draft.explanation}]
         draft.build_summary['equipment_created'] = sum(c.change == 'created' and c.entity_kind == 'equipment' for c in draft.changes)
         draft.build_summary['points_created'] = sum(c.change == 'created' and c.entity_kind == 'point' for c in draft.changes)
+        draft.build_summary.update(plan=plan.model_dump(), budget=llm.summary(),
+                                   entities_created=sum(c.change == 'created' and c.entity_kind != 'relationship'
+                                                        for c in draft.changes))
+        draft.notes.extend('Deferred: ' + item for item in plan.deferred if 'Deferred: ' + item not in draft.notes)
         draft.evidence = list({(ref.kind, ref.ref): ref for ref in [*draft.evidence, *evidence]}.values())
         project._put_proposal(draft)
         outcome.proposal = draft
@@ -235,6 +307,9 @@ def run_source_build(project, llm, guidance, rid, regions, instruction, run_id, 
     else:
         outcome.explanation = "The sources did not support a model proposal."
     outcome.questions = list(dict.fromkeys(questions))
+    outcome.steps = llm.calls
+    outcome.input_tokens = llm.input_tokens
+    outcome.output_tokens = llm.output_tokens
     return outcome
 
 
@@ -243,7 +318,9 @@ def run_with_evidence(project, llm, guidance, rid, selection, instruction, run_i
     """Attach chosen sources to a correction: indexed sources supply the passages relevant to the
     request; any others are read in bounded batches into cited notes first."""
     found = retrieved_for(project, llm, selection.source_regions,
-                          request_query(project, rid, selection, instruction, prior_proposal), progress)
+                          request_query(project, rid, selection, instruction, prior_proposal)
+                          + "\n" + "\n".join(turn.get("text", "") for turn in kwargs.get("history") or []
+                                               if turn.get("role") == "user")[-4000:], progress)
     if found.unindexed:
         notes, evidence, questions, usage = read_source_set(project, llm, found.unindexed, instruction, progress, cancel)
     else:

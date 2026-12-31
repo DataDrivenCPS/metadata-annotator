@@ -124,7 +124,7 @@ def cell(rows: list[list[str]], r: int, c: int) -> str:
     return rows[r][c].strip() if r < len(rows) and c < len(rows[r]) else ""
 
 
-_NAME_HEADERS = re.compile(r"^(tag|tag ?name|point|point ?name|name|object ?name|label|id|point ?id)$", re.I)
+_NAME_HEADERS = re.compile(r"^(tag|tag[ _]?name|point|point[ _]?name|stream[ _]?name|name|object[ _]?name|label|id|point[ _]?id)$", re.I)
 _NUMERIC = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$")
 _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
@@ -144,7 +144,7 @@ def suggest_config(rows: list[list[str]], delimiter: str) -> tuple[CsvImportConf
         sum(bool(_NUMERIC.match(cell(body, r, c))) for r in range(len(body))) / max(len(body), 1)
         for c in range(width)
     ]
-    for c, h in enumerate(header):
+    for c, h in sorted(enumerate(header), key=lambda item: item[1].lower().replace('_', ' ') in ('id', 'point id')):
         if _NAME_HEADERS.match(h):
             return (CsvImportConfig(layout="row_points", delimiter=delimiter, name_column=c, header_row=0,
                                     first_data_row=1, metadata_columns=[i for i in range(width) if i != c]),

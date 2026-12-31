@@ -9,6 +9,8 @@ shape ``documents.source_context`` produces. Model entities created from it link
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -81,10 +83,37 @@ def served_by_index(project: "Project", region: SourceRegion, states: dict[str, 
             and not (source.kind == "image" and region.bbox) and region.text_range is None)
 
 
+def _csv_passages(project: "Project", region: SourceRegion, query: str, limit: int, *, sample: bool = False):
+    """Search imported records, keeping their original observation ids and coordinates."""
+    if limit <= 0:
+        return []
+    selected_ids = set(region.observation_ids) if region.observation_ids is not None else None
+    records = [o for o in project.observations(region.source_id)
+               if o.kind == "point_record" and o.status != "superseded"
+               and (selected_ids is None or o.id in selected_ids)
+               and (region.rows is None or o.location.row in region.rows)]
+    terms = {t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 1 and t not in idx._STOP}
+    ranked = []
+    for order, obs in enumerate(records):
+        text = json.dumps(obs.content, ensure_ascii=False)
+        lower = text.lower()
+        score = sum(t in lower for t in terms)
+        if score:
+            ranked.append((-score, order, obs, text))
+    if ranked:
+        return [(o, text) for _, _, o, text in sorted(ranked, key=lambda r: r[:2])[:limit]]
+    if sample and records:
+        return [(records[i], json.dumps(records[i].content, ensure_ascii=False))
+                for i in sorted({n * len(records) // min(limit, len(records))
+                                 for n in range(min(limit, len(records)))})]
+    return []
+
+
 def retrieve(project: "Project", regions: list[SourceRegion], query: str, embedder: "Embedder | None",
              *, budget_chars: int = 12000, per_source: int = PASSAGES_PER_SOURCE, view: bool = False) -> Retrieved:
     """Passages of the attached regions relevant to ``query``. Regions whose source is not indexed
-    (or is a point list, or an image region drawn by the person) are returned in ``unindexed``."""
+    (or is an image region drawn by the person) are returned in ``unindexed``.
+    Configured CSV point lists supply bounded records and remain searchable without an index."""
     out = Retrieved()
     states = idx.statuses(project)
     blocks: list[str] = []
@@ -92,6 +121,20 @@ def retrieve(project: "Project", regions: list[SourceRegion], query: str, embedd
     seen: set[str] = set()
     for region in regions:
         source = project.source(region.source_id)
+        if source.kind == "csv" and source.status == "configured":
+            for obs, text in _csv_passages(project, region, query, 20, sample=True):
+                if obs.id in seen:
+                    continue
+                label = f"{source.filename}, row {obs.location.row}"
+                block = f"Source evidence {obs.id}: {label} (role: {region.role})\n{text}"
+                if used + len(block) > budget_chars:
+                    continue
+                seen.add(obs.id)
+                out.evidence.append(EvidenceRef(kind="observation", ref=obs.id, summary=label))
+                blocks.append(block)
+                used += len(block)
+                out.passages += 1
+            continue
         if not served_by_index(project, region, states):
             out.unindexed.append(region)
             continue
@@ -132,16 +175,19 @@ def retrieve(project: "Project", regions: list[SourceRegion], query: str, embedd
 
 def search_passages(project: "Project", query: str, embedder: "Embedder | None", source: str | None = None,
                     k: int = 5) -> tuple[list[dict[str, Any]], list[EvidenceRef]]:
-    """The ``search_sources`` tool: passages across the project's indexed sources (or the one named
+    """The ``search_sources`` tool: records and passages across searchable sources (or the one named
     by id or file name), each with an observation id the model can cite."""
-    sources = {s.id: s for s in project.sources() if s.kind in idx.INDEXED_KINDS}
+    sources = {s.id: s for s in project.sources() if s.kind in idx.INDEXED_KINDS
+               or (s.kind == "csv" and s.status == "configured")}
     scope = None
     if source:
         scope = [s.id for s in sources.values() if source in (s.id, s.filename)] or \
                 [s.id for s in sources.values() if source.lower() in s.filename.lower()]
         if not scope:
-            return [{"error": f"no indexed source {source!r}; indexed: {', '.join(s.filename for s in sources.values()) or 'none'}"}], []
-    hits = idx.search(project, query, source_ids=scope, k=k, embedder=embedder)
+            return [{"error": f"no searchable source {source!r}; searchable: {', '.join(s.filename for s in sources.values()) or 'none'}"}], []
+    selected = [s for s in sources.values() if scope is None or s.id in scope]
+    document_ids = [s.id for s in selected if s.kind in idx.INDEXED_KINDS]
+    hits = idx.search(project, query, source_ids=document_ids, k=k, embedder=embedder) if document_ids else []
     found = idx.chunks(project, [h.chunk_id for h in hits])
     results, refs = [], []
     for hit in hits:
@@ -152,8 +198,15 @@ def search_passages(project: "Project", query: str, embedder: "Embedder | None",
         oid, label = observe(project, passage, s.filename, s.kind)
         refs.append(EvidenceRef(kind="observation", ref=oid, summary=label))
         results.append({"observation_id": oid, "source": label, "text": passage["text"]})
+    for s in selected:
+        if s.kind != "csv":
+            continue
+        for obs, text in _csv_passages(project, SourceRegion(source_id=s.id), query, k):
+            label = f"{s.filename}, row {obs.location.row}"
+            refs.append(EvidenceRef(kind="observation", ref=obs.id, summary=label))
+            results.append({"observation_id": obs.id, "source": label, "text": text})
     if not results:
         indexed = [s.filename for sid, s in sources.items() if (idx.status(project, sid) or {}).get("status") == "ready"]
         return [{"note": f"No passages match {query!r}." + (f" Indexed sources: {', '.join(indexed)}." if indexed
-                                                             else " No uploaded document is indexed yet.")}], []
-    return results, refs
+                                                             else " Try another query or check source import settings.")}], []
+    return results[:k], refs[:k]

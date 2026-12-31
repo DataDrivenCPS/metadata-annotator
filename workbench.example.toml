@@ -26,6 +26,10 @@ max_steps = 8
 # comes back with the same problems. Then the valid operations are proposed and the rest are
 # listed on the proposal as left out, with a "Try these again" button.
 max_repairs = 2
+# Shared limits across planning, extraction and optional enrichment in one build.
+build_max_calls = 32
+build_max_tokens = 150000
+build_max_entities = 2000
 
 [retrieval]
 # Uploaded PDFs, images and documents are indexed in the background for search, and the
@@ -109,7 +113,7 @@ base_url = "http://127.0.0.1:8081/v1"
 # --models-dir (router mode) offers several; each appears as "local · <model>". Set model to
 # pin one instead.
 strict_schema = true
-timeout_s = 600
+timeout_s = 3600
 concurrency = 1
 # context_tokens = 32768
 
@@ -133,7 +137,7 @@ kind = "anthropic"
 model = "claude-opus-5-5"
 api_key_env = "ANTHROPIC_API_KEY"
 supports_images = true
-timeout_s = 300
+timeout_s = 3600
 concurrency = 4
 # request_options = { effort = "medium" }
 
@@ -150,7 +154,7 @@ model = "gpt-6-luna"
 api_key_env = "OPENAI_API_KEY"
 supports_images = true
 strict_schema = false
-timeout_s = 300
+timeout_s = 3600
 concurrency = 4
 
 # OPENROUTER — set: export OPENROUTER_API_KEY="your-openrouter-api-key"
@@ -168,7 +172,7 @@ model = "openai/gpt-6-luna"
 api_key_env = "OPENROUTER_API_KEY"
 supports_images = true
 strict_schema = false
-timeout_s = 300
+timeout_s = 3600
 concurrency = 4
 request_options = { provider = { require_parameters = true } }
 # For a model supporting OpenRouter's unified reasoning option, add

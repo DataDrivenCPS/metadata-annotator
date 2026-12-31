@@ -351,8 +351,8 @@ class AgentTools:
             + "\ntrace(entity_id, direction?, depth?) - follow connections from equipment: direction downstream"
               " (default), upstream or both; depth in hops (default 4)"
             + "\nread_evidence(observation_id) - the source record behind an entity"
-            + ("\nsearch_sources(query, source?) - passages of the uploaded documents (manuals, datasheets,"
-               " drawings) matching the query; source narrows to one file. Each passage has an observation_id"
+            + ("\nsearch_sources(query, source?) - records and passages of uploaded CSV point lists, manuals, datasheets,"
+               " and drawings matching the query; source narrows to one file. Each passage has an observation_id"
                " to cite in the evidence of operations it supports" if search else "")
             + ("\nview_source(observation_id | source, page?, box?) - look at a drawing or page: the region"
                " behind a source passage or label, or a page of an uploaded PDF or image, with box"

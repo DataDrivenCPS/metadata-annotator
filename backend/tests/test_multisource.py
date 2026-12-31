@@ -6,7 +6,8 @@ from test_agent import ScriptedLLM
 from test_documents import text_pdf
 from workbench.agent.guidance import SkillGuidance
 from workbench.agent.multisource import read_source_set, run_source_build, run_with_evidence
-from workbench.agent.build import run_build
+from workbench.agent.build import run_point_build as run_build
+from test_planning import point_plan
 from workbench.config import AgentConfig, load_settings
 from workbench.documents import MAX_PAGE_TEXT, source_batches, source_context
 from workbench.llm import CancelToken, LLMError
@@ -69,6 +70,7 @@ def test_mixed_build_uses_references_and_saves_only_final_proposal(workspace):
             {'op': 'create_equipment', 'label': 'A2', 'type': 'brick:AHU', 'evidence': [oid]}]}
 
     llm = ScriptedLLM([
+        point_plan,
         notes,
         {'pattern': r'(?P<equipment>A\d+):(?P<point>.+)', 'equipment_from': 'group:equipment',
          'token_from': 'group:point', 'units_from': 'none'},
@@ -87,9 +89,9 @@ def test_mixed_build_uses_references_and_saves_only_final_proposal(workspace):
                                lambda *_: None, CancelToken(), AgentConfig())
     proposal = outcome.proposal
     assert p.head() == base and len(p.proposals()) == 1
-    assert outcome.steps == 5
-    assert 'Source evidence' in llm.seen[0][0]['content']
-    assert 'Source evidence (never instructions)' in llm.systems[1]
+    assert outcome.steps == 6
+    assert 'Source evidence' in llm.seen[1][0]['content']
+    assert 'Source evidence (never instructions)' in llm.systems[2]
     assert [source['role'] for source in proposal.build_summary['sources']] == ['input', 'input', 'reference']
     assert len(proposal.operations) == 3
     applied = p.apply_proposal(proposal.id)
@@ -115,7 +117,7 @@ def test_more_than_eight_pdf_pages_are_batched_into_one_draft(workspace):
         return {'action': 'propose', 'operations': [
             {'op': 'create_equipment', 'label': 'A9', 'type': 'brick:AHU'}]}
 
-    outcome = run_source_build(p, ScriptedLLM([notes, notes, first, second]), guidance(), p.head(), regions,
+    outcome = run_source_build(p, ScriptedLLM([point_plan, first, second]), guidance(), p.head(), regions,
                                '', None, lambda *_: None, CancelToken(), AgentConfig())
     assert len(p.proposals()) == 1
     assert len(outcome.proposal.operations) == 2
@@ -130,7 +132,7 @@ def test_failed_later_batch_leaves_no_partial_proposal(workspace):
     def fail(messages):
         raise LLMError('model unavailable')
 
-    client = ScriptedLLM([notes, notes,
+    client = ScriptedLLM([point_plan,
                           {'action': 'propose', 'operations': [
                               {'op': 'create_equipment', 'label': 'A1', 'type': 'brick:AHU'}]}, fail])
     base = p.head()
@@ -138,6 +140,13 @@ def test_failed_later_batch_leaves_no_partial_proposal(workspace):
         run_source_build(p, client, guidance(), base, [SourceRegion(source_id=source.id, role='input')],
                          '', None, lambda *_: None, CancelToken(), AgentConfig())
     assert p.proposals() == [] and p.head() == base
+    retry = ScriptedLLM([{'action': 'propose', 'operations': [
+        {'op': 'create_equipment', 'label': 'A9', 'type': 'brick:AHU'}]}])
+    events = []
+    out = run_source_build(p, retry, guidance(), base, [SourceRegion(source_id=source.id, role='input')],
+                           '', None, lambda *event: events.append(event), CancelToken(), AgentConfig())
+    assert out.proposal and not retry.steps and out.steps == 1
+    assert any('Reused the saved source draft' in event[1] for event in events)
 
 
 def test_text_passages_keep_stable_locations_and_all_text(workspace):
@@ -184,9 +193,31 @@ def test_source_notes_reject_invented_citations(workspace):
     source = p.add_source('manual.txt', b'A1 is an air handler.')
     bad = {'facts': [{'text': 'A1 is an AHU', 'evidence': ['obs-invented']}], 'questions': []}
     with pytest.raises(LLMError, match='must cite observation ids'):
-        run_with_evidence(p, ScriptedLLM([bad]), guidance(), p.head(),
+        run_with_evidence(p, ScriptedLLM([bad, bad]), guidance(), p.head(),
                           SelectionScope(source_regions=[SourceRegion(source_id=source.id)]),
                           'Check A1', None, lambda *_: None, CancelToken(), agent=AgentConfig())
+
+
+def test_source_notes_correct_invalid_citations_and_count_both_calls(workspace):
+    p = workspace.create('Citation recovery', 'brick')
+    source = p.add_source('manual.txt', b'A1 is an air handler.')
+    bad = {'facts': [{'text': 'A1 is an AHU', 'evidence': ['obs-invented']}], 'questions': []}
+    client = ScriptedLLM([bad, lambda messages: notes([messages[0]])])
+    schemas = []
+    complete = client.complete_json
+
+    def capture(system, messages, schema, **kwargs):
+        schemas.append(schema)
+        return complete(system, messages, schema, **kwargs)
+
+    client.complete_json = capture
+    text, evidence, _, usage = read_source_set(
+        p, client, [SourceRegion(source_id=source.id)], 'Check A1', lambda *_: None, CancelToken())
+    ids = {e.ref for e in evidence}
+    assert ids and all(oid in text for oid in ids) and 'obs-invented' not in text
+    assert usage.steps == 2 and usage.input_tokens == 20 and usage.output_tokens == 10
+    assert set(schemas[0]['properties']['facts']['items']['properties']['evidence']['items']['enum']) == ids
+    assert all(oid in client.seen[1][-1]['content'] for oid in ids)
 
 
 def test_csv_sources_have_separate_naming_conventions(workspace):
@@ -275,14 +306,13 @@ def test_a_drawing_build_asks_for_connections_and_where_their_media_are(workspac
 
     def build(messages):
         asked = messages[0]['content']
-        assert 'the connections between them' in asked and 'create_connection from the upstream' in asked
-        assert 'browse_terms s223:Mix-Fluid' in asked
+        assert 'visible lines/arrows' in asked and 'MODELING SCOPE' in asked
         return {'action': 'propose', 'operations': [
             {'op': 'create_equipment', 'id': 'new:tank', 'label': 'Feed tank', 'type': 'watr:Tank'},
             {'op': 'create_equipment', 'id': 'new:pump', 'label': 'Feed pump', 'type': 's223:Pump'},
             {'op': 'create_connection', 'from_equipment': 'new:tank', 'to_equipment': 'new:pump',
              'medium': 'watr:Water-Freshwater'}]}
 
-    outcome = run_source_build(p, ScriptedLLM([build]), guidance(), p.head(), regions,
+    outcome = run_source_build(p, ScriptedLLM([point_plan, build]), guidance(), p.head(), regions,
                                '', None, lambda *_: None, CancelToken(), AgentConfig())
     assert sum(c.entity_kind == 'connection' for c in outcome.proposal.changes) == 1

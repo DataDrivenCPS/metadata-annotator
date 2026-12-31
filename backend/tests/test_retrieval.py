@@ -408,6 +408,7 @@ def test_an_owner_leaves_its_parser_running_when_another_workbench_uses_it(tmp_p
 # ------------------------------------------------- the assistant reads the index
 
 from test_agent import ScriptedLLM  # noqa: E402
+from test_planning import point_plan  # noqa: E402
 from workbench.agent.correction import run_correction  # noqa: E402
 from workbench.agent.guidance import SkillGuidance  # noqa: E402
 from workbench.agent.multisource import run_source_build, run_with_evidence  # noqa: E402
@@ -538,6 +539,42 @@ def test_without_indexed_documents_the_tool_is_not_offered(workspace, indexer):
     assert "search_sources" not in llm.systems[0]
 
 
+def test_csv_attachment_is_bounded_searchable_and_cites_original_records(workspace):
+    from workbench.retrieval.evidence import retrieve, search_passages
+
+    p, rev, equipment = with_air_handler(workspace)
+    data = 'Name\n' + ''.join(f'AC_AHU{i}:Temp\n' for i in range(100)) + 'AC_Boiler01:Temp\n'
+    source = p.add_source('streams.csv', data.encode())
+    p.confirm_csv_mapping(source.id, CsvImportConfig(layout='row_points', delimiter=',', header_row=0,
+                                                    first_data_row=1, name_column=0))
+    original = {o.id for o in p.observations(source.id)}
+    region = SourceRegion(source_id=source.id)
+    found = retrieve(p, [region], 'attached', None, budget_chars=3000)
+    assert not found.unindexed and 0 < found.passages <= 20
+    assert sum(map(len, found.blocks)) <= 3000
+    assert {e.ref for e in found.evidence} <= original
+    records, refs = search_passages(p, 'Boiler01', None, source='streams.csv')
+    assert len(records) == 1 and 'AC_Boiler01:Temp' in records[0]['text']
+    assert refs[0].ref == records[0]['observation_id'] in original
+    boiler = p.store.get_body('observations', refs[0].ref)
+    chosen = retrieve(p, [SourceRegion(source_id=source.id, rows=[boiler['location']['row']])],
+                      'AHU', None)
+    assert [e.ref for e in chosen.evidence] == [refs[0].ref]
+    assert search_passages(p, 'missing_record', None, source=source.id)[1] == []
+    assert search_passages(p, 'Boiler01', None, source='other.csv')[1] == []
+
+    def change(messages):
+        assert 'AC_Boiler01:Temp' in messages[0]['content']
+        return {'action': 'propose', 'operations': []}
+
+    llm = ScriptedLLM([{'action': 'search_sources', 'args': {'query': 'Boiler01', 'source': source.id}}, change])
+    outcome = run_with_evidence(p, llm, guidance(), rev.id, SelectionScope(source_regions=[region]),
+                                'attached', None, lambda *_: None, CancelToken(), agent=AgentConfig(),
+                                history=[{'role': 'user', 'text': 'Inspect Boiler01'}])
+    assert outcome.steps == 2 and not llm.steps  # no summarization calls over the CSV
+    assert 'search_sources(query, source?)' in llm.systems[0]
+
+
 def test_builds_retrieve_reference_passages_for_each_input_batch(workspace, indexer):
     p = workspace.create("Build with manual", "brick")
     csv = p.add_source("points.csv", b"Name\nA1:Temp\n")
@@ -564,7 +601,7 @@ def test_builds_retrieve_reference_passages_for_each_input_batch(workspace, inde
             {"op": "create_equipment", "label": "A2", "type": "brick:AHU", "evidence": [oid]}]}
 
     llm = ScriptedLLM([
-        notes,
+        point_plan,
         {"pattern": r"(?P<equipment>A\d+):(?P<point>.+)", "equipment_from": "group:equipment",
          "token_from": "group:point", "units_from": "none"},
         {"action": "map", "mappings": [{"id": "T1", "point_type": "brick:Zone_Air_Temperature_Sensor"}]},
@@ -573,7 +610,7 @@ def test_builds_retrieve_reference_passages_for_each_input_batch(workspace, inde
     ])
     outcome = run_source_build(p, llm, guidance(), p.head(), regions, "Build the air handlers", None,
                                lambda *_: None, CancelToken(), AgentConfig())
-    assert len(read) == 1 and "manual.txt" not in read[0]  # the manual is retrieved, not read whole
+    assert not read  # inputs go directly into drafts; the reference is retrieved
     assert all("zone air temperature" in system for system in llm.systems[1:4])  # point mapping saw it
     proposal = outcome.proposal
     assert "Reference passages:" in proposal.build_summary["source_notes"]

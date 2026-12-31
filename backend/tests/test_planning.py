@@ -115,7 +115,12 @@ def test_repeating_a_capped_build_creates_the_remaining_entities(workspace):
 
 
 @pytest.mark.parametrize('entity_limit', [1, 2000])
-def test_point_rules_and_mapping_enrich_one_identity_even_at_the_entity_limit(workspace, entity_limit):
+@pytest.mark.parametrize('mapped_type,rule_type', [
+    ('brick:Temperature_Sensor', 'brick:Point'), (None, 'brick:Temperature_Sensor'),
+])
+def test_point_rules_and_mapping_enrich_one_identity_even_at_the_entity_limit(
+    workspace, entity_limit, mapped_type, rule_type,
+):
     p = workspace.create('Enrich planned point', 'brick')
     src = source(p, ['A1:Temp'])
 
@@ -124,21 +129,21 @@ def test_point_rules_and_mapping_enrich_one_identity_even_at_the_entity_limit(wo
         return {'action': 'plan', 'plan': {
             'explanation': 'Create and classify points', 'target_types': ['brick:Point'], 'map_points': True,
             'entity_rules': [{'id': 'point', 'source_id': src.id,
-                'pattern': r'(?P<name>.+)', 'type': 'brick:Point',
+                'pattern': r'(?P<name>.+)', 'type': rule_type,
                 'label_template': 'Signal {name}', 'key_template': '{name}',
                 'evidence': [inv['sample'][0]['observation_id']]}]}}
 
     llm = ScriptedLLM([plan,
         {'pattern': r'(?P<point>.+)', 'equipment_from': 'none', 'token_from': 'group:point'},
-        {'action': 'map', 'mappings': [{'id': 'T1', 'point_type': 'brick:Temperature_Sensor'}]}])
+        {'action': 'map', 'mappings': [{'id': 'T1', 'point_type': mapped_type}]}])
     out = run_build(p, llm, SkillGuidance(load_settings().skill_dir), p.head(), [src.id],
                     'Create and classify points', None, lambda *_: None, CancelToken(),
                     agent=AgentConfig(build_max_entities=entity_limit))
     assert not llm.steps
     assert sum(op.op.startswith('create_') for op in out.proposal.operations) == 1
     assert out.proposal.build_summary['points_created'] == 1
-    assert out.proposal.build_summary['mapped_tokens'] == 1
-    assert out.proposal.build_summary['unmapped_records'] == 0
+    assert out.proposal.build_summary['mapped_tokens'] == int(mapped_type is not None)
+    assert out.proposal.build_summary['unmapped_records'] == int(mapped_type is None)
     p.apply_proposal(out.proposal.id)
     points = p.view(p.head()).points
     assert len(points) == 1 and points[0].label == 'Signal A1:Temp'

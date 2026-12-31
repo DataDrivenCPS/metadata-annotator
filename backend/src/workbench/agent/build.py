@@ -863,9 +863,12 @@ def _build_ops(project: Project, rid: str, tgroups: list[TokenGroup], egroups: l
                 op["equipment"] = equip_ref[r.equip]
             if family == "brick":
                 fallback = "https://brickschema.org/schema/Brick#Point"
-                if not m and scope and not any(vocab.is_a(fallback, allowed) for allowed in scope.target_types):
+                if not m and not targets and scope and not any(
+                    vocab.is_a(fallback, allowed) for allowed in scope.target_types
+                ):
                     continue
-                op["point_type"] = (m or {}).get("point_type") or "https://brickschema.org/schema/Brick#Point"
+                if m or not targets:
+                    op["point_type"] = (m or {}).get("point_type") or fallback
                 if m and m.get("unit"):
                     op["unit"] = m["unit"]
             else:

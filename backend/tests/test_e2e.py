@@ -336,7 +336,8 @@ def test_checking_citations_opens_the_source_at_the_cited_place(live, page, tmp_
             {"op": "create_equipment", "label": "TK-2", "type": "brick:AHU", "evidence": ids},
             {"op": "update_equipment", "id": eid, "label": "RENAMED"}]}
 
-    llm.steps = [propose]
+    llm.steps = [{'action': 'plan', 'plan': {'explanation': 'Inventory the cited air handler',
+                                           'target_types': ['brick:Equipment']}}, propose]
     llm.supports_images = True
     httpx.post(f"{base}/api/projects/{pid}/build", json={
         "base_revision": head, "source_ids": [pdf], "source_pages": {pdf: [2]}}, timeout=120).raise_for_status()
